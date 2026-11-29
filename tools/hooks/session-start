@@ -1,0 +1,158 @@
+#!/usr/bin/env node
+// 振り分けの指示は不明なら実行する側に倒す（要件 5 章）。どんな失敗でも終了コード 0 で、読めたものは出す。
+// Claude Code は、フック一つの出力が 10,000 字を超えると、全文をファイルに保存し、文脈には先頭 2,000 字の抜粋だけを入れる。上限はフックごとに掛かる。
+// そこで出力を三つの部分に分け、hooks.json が部分ごとに一つずつフックを登録する。引数が部分の名前である。
+//   routing     振り分けの指示、triggers、GORI_SYSTEM_REPORT の値、人間の対応が要ることの知らせ
+//   criteria    索引の判断基準の行
+//   procedures  索引の残りの行（手順書）
+// 部分が届く順は決まっていないので、部分は互いの位置に頼らない。各部分が上限に収まることは tests/hooks/session-start.test.mjs が確かめる。
+// GORI_SYSTEM_REPORT は、0 なら 0、それ以外の値と未設定は既定の 1 である（報告の規則は config/routing）。
+// 知らせは当てはまるときだけ一行ずつ足す。承認待ちの候補の件数と、直近の抽出の失敗（H-I4、H-I10）、無人の作業の取り込み待ち、停止、失敗、取り込んだ後に残ったことである（H-E11）。
+import { spawnSync } from 'node:child_process';
+import { readdirSync, readFileSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { isAuto } from '../lib/auto.mjs';
+
+// この gori のチェックアウトの下の全リポジトリのプールで、proposed の件数を数える。git のチェックアウトでなければ何も足さない。
+async function pendingNotice(root) {
+  try {
+    const { loadItems, repoNames, reposDir } = await import('../lib/pool.mjs');
+    let repos;
+    try {
+      repos = reposDir(root);
+    } catch {
+      return null;
+    }
+    const names = repoNames(root);
+    let n = 0;
+    for (const name of names) {
+      try {
+        n += loadItems(join(repos, name, 'pool')).filter((it) => it.fields.status === 'proposed').length;
+      } catch (e) {
+        console.error(`session-start: ${name} のプールを読めない: ${e.message}`);
+      }
+    }
+    if (n === 0) return null;
+    return `承認待ち: 改善候補のプールに proposed の候補が ${n} 件ある（\`${join(root, 'tools', 'records', 'pool')} list --all --status proposed\` で一覧できる）。人間の対応が要ることなので、GORI_SYSTEM_REPORT が 0 でも、最初の返答の終わりに件数を一行で人間に伝える。`;
+  } catch (e) {
+    console.error(`session-start: 承認待ちの件数を数えられない: ${e.message}`);
+    return null;
+  }
+}
+
+// 実際に走った最新の抽出（exit= の行を持つログ）が失敗していれば知らせる。起動を見送った記録（skipped=）は読み飛ばす。
+async function extractNotice() {
+  try {
+    const { goriHome } = await import('../lib/learning.mjs');
+    const dir = join(goriHome(), 'logs');
+    let files;
+    try {
+      files = readdirSync(dir).filter((f) => /^extract-.+\.log$/.test(f)).sort().reverse();
+    } catch {
+      return null;
+    }
+    for (const f of files) {
+      let text;
+      try {
+        text = readFileSync(join(dir, f), 'utf8');
+      } catch {
+        continue;
+      }
+      const field = (k) => new RegExp(`^${k}=(.*)$`, 'm').exec(text)?.[1].trim();
+      const exit = field('exit');
+      if (exit === undefined) continue;
+      const scout = field('procedure-scout-exit');
+      const bad = [exit !== '0' && `exit=${exit}`, scout !== undefined && scout !== '0' && scout !== '-' && `procedure-scout-exit=${scout}`].filter(Boolean);
+      if (!bad.length) return null;
+      const m = /^extract-(\d{4}-\d{2}-\d{2})T(\d{2})-(\d{2})-(\d{2})-(\d{3})Z\.log$/.exec(f);
+      const at = m ? new Date(`${m[1]}T${m[2]}:${m[3]}:${m[4]}.${m[5]}Z`) : null;
+      const p = (x) => String(x).padStart(2, '0');
+      const when = at && !Number.isNaN(at.getTime()) ? `${at.getFullYear()}-${p(at.getMonth() + 1)}-${p(at.getDate())} ${p(at.getHours())}:${p(at.getMinutes())}` : f;
+      return `抽出の失敗: 直近の抽出（${when}）が ${bad.join('、')} で終わった。ログ: ${join(dir, f)}。人間の対応が要ることなので、GORI_SYSTEM_REPORT が 0 でも、最初の返答の終わりに一行で人間に伝える。`;
+    }
+    return null;
+  } catch (e) {
+    console.error(`session-start: 抽出のログを読めない: ${e.message}`);
+    return null;
+  }
+}
+
+// 無人の作業（tools/auto/run）のうち、人間の対応が要るもの。窓口を閉じていた間の控えである。
+async function autoNotices(root) {
+  try {
+    const r = spawnSync('git', ['-C', root, 'rev-parse', '--path-format=absolute', '--git-common-dir'], { encoding: 'utf8' });
+    if (r.status !== 0) return [];
+    const { autoStatus } = await import('../lib/auto-status.mjs');
+    // レビュー結果を確かめる道具は、このフックと同じチェックアウトのものを使う。
+    const { merge, stopped, failure, left } = autoStatus(root, resolve(dirname(fileURLToPath(import.meta.url)), '..', '..'));
+    const tail = `（\`${join(root, 'tools', 'auto', 'status')}\` で一覧できる）。人間の対応が要ることなので、GORI_SYSTEM_REPORT が 0 でも、最初の返答の終わりに一行で人間に伝える。`;
+    return [
+      merge.length && `取り込み待ち: 無人の作業でレビューに合格し、人間の取り込みを待つ作業が ${merge.length} 件ある${tail}`,
+      stopped.length && `止まった作業: 無人の作業で、人間を待って止まった作業が ${stopped.length} 件ある${tail}`,
+      left.length && `取り込みの後始末: 無人で main に取り込んだ後、記録か片付けが残っている作業が ${left.length} 件ある${tail}`,
+      failure && `無人の作業の失敗: 直近の実行（${failure.when}、${failure.pool}）が失敗で終わった: ${failure.reason}${tail}`,
+    ].filter(Boolean);
+  } catch (e) {
+    console.error(`session-start: 無人の作業の状態を読めない: ${e.message}`);
+    return [];
+  }
+}
+
+const FALLBACK = '依頼を受けたら、gori の knowledge/index.md を読み、当てはまる手順書に従う。当てはまる手順書が無ければ、その場で手順書を設計する。';
+
+const part = process.argv[2];
+try {
+  const root = process.env.CLAUDE_PLUGIN_ROOT || resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
+  const read = (rel) => {
+    try {
+      return readFileSync(join(root, rel), 'utf8').replace(/\r\n/g, '\n');
+    } catch (e) {
+      console.error(`session-start: ${rel} を読めない: ${e.message}`);
+      return null;
+    }
+  };
+  // 閉じの --- が無いなど壊れた frontmatter は剥がせないので、全体を本文として出す。
+  const stripFrontmatter = (text) => {
+    const lines = text.split('\n');
+    if (lines[0].trimEnd() !== '---') return text;
+    const end = lines.findIndex((l, i) => i > 0 && l.trimEnd() === '---');
+    return end < 0 ? text : lines.slice(end + 1).join('\n');
+  };
+  // 索引の行を、判断基準の行とそれ以外に分ける。索引の見出しは部分ごとに付け直す。
+  const indexRows = (title, pick) => {
+    const text = read('knowledge/index.md');
+    if (text === null) return [];
+    const rows = text.split('\n').filter((l) => l.trim() && l.trim() !== '# 索引' && pick(l.startsWith('criteria/')));
+    return rows.length ? [`# 索引（${title}）`, rows.join('\n')] : [];
+  };
+  const parts = [];
+  if (part === 'routing') {
+    const routing = read('knowledge/config/routing.md');
+    parts.push(routing === null ? FALLBACK : stripFrontmatter(routing));
+    const triggers = read('knowledge/config/triggers.md');
+    if (triggers !== null) parts.push(stripFrontmatter(triggers));
+    const systemReport = (process.env.GORI_SYSTEM_REPORT ?? '').trim() === '0' ? '0' : '1';
+    parts.push(`GORI_SYSTEM_REPORT=${systemReport}`);
+    // 抽出、レビュー、無人の作業のセッションは人間と話さないので、足さない。
+    if (!process.env.GORI_EXTRACTING && !process.env.GORI_REVIEWING && !isAuto()) {
+      const notices = [await pendingNotice(root), await extractNotice(), ...(await autoNotices(root))].filter(Boolean);
+      if (notices.length) parts.push(notices.join('\n'));
+    }
+  } else if (part === 'criteria') {
+    parts.push(...indexRows('判断基準', (isCriterion) => isCriterion));
+  } else if (part === 'procedures') {
+    parts.push(...indexRows('手順書', (isCriterion) => !isCriterion));
+  } else {
+    console.error(`session-start: 部分の名前が要る（routing、criteria、procedures）: ${part ?? ''}`);
+    parts.push(FALLBACK);
+  }
+  const out = parts.map((p) => p.trim()).filter(Boolean).join('\n\n');
+  if (out) process.stdout.write(`${out.split('${CLAUDE_PLUGIN_ROOT}').join(root)}\n`);
+} catch (e) {
+  console.error(`session-start: ${e.message}`);
+  try {
+    if (part !== 'criteria' && part !== 'procedures') process.stdout.write(`${FALLBACK}\n`);
+  } catch {}
+}
+process.exit(0);

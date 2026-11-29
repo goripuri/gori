@@ -1,0 +1,90 @@
+#!/usr/bin/env bash
+# gori のチェックアウトからの導入。何度実行しても同じ状態になる。
+set -eu
+
+usage() {
+  cat <<'EOF'
+使い方: tools/repo/install [-h | --help | --remove-hooks]
+
+このスクリプトを置いた gori のチェックアウトを、このマシンに導入する。
+  - マーケットプレイス gori の参照先をこのチェックアウトにし、プラグイン gori@gori を入れる
+  - core.hooksPath を tools/repo/githooks にする
+  - Claude Code の設定ファイル（~/.claude/settings.json）に、WorktreeCreate と WorktreeRemove のフックを足す
+    以後、どのリポジトリでも、Claude Code が作る worktree は .worktree/<リポジトリ名>/ の下にできる
+    Claude Code が手放した worktree は、マージ済みか、commit も変更も無いときだけ消える
+--remove-hooks は、設定ファイルに足したフックだけを外す。ほかの設定と、プラグインの登録は変えない。
+git worktree の中では実行できない。本体のチェックアウトの tools/repo/install を実行する。
+EOF
+}
+
+# 引数は使い方の表示と、フックを外す指定だけを受け付ける。どの場合も、claude を呼ぶ前に判定を終える。
+remove_hooks=0
+if [ "$#" -gt 0 ]; then
+  case "$1" in
+    -h | --help)
+      if [ "$#" -eq 1 ]; then
+        usage
+        exit 0
+      fi
+      ;;
+    --remove-hooks)
+      [ "$#" -eq 1 ] && remove_hooks=1
+      ;;
+  esac
+fi
+if [ "$#" -gt 0 ] && [ "$remove_hooks" = 0 ]; then
+  echo "install: 引数を受け付けない: $*" >&2
+  usage >&2
+  exit 2
+fi
+
+root="$(cd "$(dirname "$0")/../.." && pwd)"
+
+# 設定ファイルのフックを外す。プラグインの登録と core.hooksPath は変えない。
+if [ "$remove_hooks" = 1 ]; then
+  if ! command -v node >/dev/null 2>&1; then
+    echo "install: 次のコマンドが無い: node" >&2
+    exit 1
+  fi
+  "$root/tools/repo/settings-hooks" remove || exit $?
+  echo "install: 設定ファイルから gori のフックを外した。足し直すには tools/repo/install を実行する"
+  exit 0
+fi
+
+missing=""
+for cmd in git node claude; do
+  command -v "$cmd" >/dev/null 2>&1 || missing="$missing $cmd"
+done
+if [ -n "$missing" ]; then
+  echo "install: 次のコマンドが無い:$missing" >&2
+  exit 1
+fi
+
+# マーケットプレイスの参照先は root になる。worktree を参照させると、片付けたときに gori が読み込めなくなる。
+if ! git_dir="$(git -C "$root" rev-parse --path-format=absolute --git-dir 2>/dev/null)" ||
+  ! common_dir="$(git -C "$root" rev-parse --path-format=absolute --git-common-dir 2>/dev/null)"; then
+  echo "install: $root は git のチェックアウトでない。gori を clone したチェックアウトで実行する" >&2
+  exit 1
+fi
+if [ "$git_dir" != "$common_dir" ]; then
+  echo "install: $root は git worktree であり、本体のチェックアウトでない。導入しない" >&2
+  # 本体の場所は worktree list の先頭に出る。common dir の親とすると、--separate-git-dir の clone で外れる。
+  main_dir="$(git -C "$root" worktree list --porcelain 2>/dev/null | sed -n '1s/^worktree //p')"
+  echo "  本体のチェックアウト ${main_dir:-（不明）} の tools/repo/install を実行する" >&2
+  exit 1
+fi
+
+claude plugin marketplace add "$root"
+claude plugin install gori@gori
+git -C "$root" config core.hooksPath tools/repo/githooks
+
+# 利用者の設定ファイルにフックを足す。利用者の環境の設定を変えるのは、導入のこの一か所だけである（criteria/user-environment）。
+# 足したか既に入っていたかと、設定ファイルの場所は、道具が出す。外す手段も一緒に伝える。
+if ! "$root/tools/repo/settings-hooks" add; then
+  echo "install: 設定ファイルにフックを足せなかった。プラグインの登録と core.hooksPath は済んでいる。上の理由を直してから、実行し直す" >&2
+  exit 1
+fi
+echo "install: Claude Code の設定ファイルに、gori のフックがある。以後、どのリポジトリでも、Claude Code が作る worktree は .worktree/<リポジトリ名>/ の下にでき、手放した worktree は、マージ済みか、commit も変更も無いときだけ消える"
+echo "install: フックを外すには: $root/tools/repo/install --remove-hooks"
+
+echo "install: 完了。このチェックアウト $root を gori として読み込む"

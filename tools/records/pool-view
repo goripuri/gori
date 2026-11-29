@@ -1,0 +1,46 @@
+#!/usr/bin/env node
+// 全リポジトリの改善候補のプールを、ブラウザで読むためのサーバー。カンバンとバックログの二つの表示を持つ。
+// 127.0.0.1 だけで待ち受ける。書き込みは、proposed の一件を todo に上げる操作だけを受け付ける。Ctrl-C で止める。応答の中身は tools/lib/pool-view.mjs が作る。
+import { createServer } from 'node:http';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { parseArgs } from '../lib/args.mjs';
+import { refuseIfAuto } from '../lib/auto.mjs';
+import { PoolError, goriCheckout } from '../lib/pool.mjs';
+import { respond } from '../lib/pool-view.mjs';
+
+const USAGE = `使い方:
+  pool-view [--port <番号>]  （既定は 4674。0 を渡すと空いている番号を使う）`;
+const die = (msg) => {
+  console.error(msg);
+  process.exit(2);
+};
+
+const { flags, positional } = parseArgs(process.argv.slice(2), { value: ['port'] }, USAGE);
+if (positional.length) die(`位置引数は取らない\n${USAGE}`);
+const port = Number(flags.port ?? 4674);
+if (!Number.isInteger(port) || port < 0 || port > 65535) die(`--port は 0 から 65535 の整数で渡す\n${USAGE}`);
+
+// todo は受け入れ条件の承認として扱うので、無人の作業にはこのサーバーを起動させない（tools/records/pool todo と同じ）。
+refuseIfAuto('pool-view の起動');
+
+let gori;
+try {
+  gori = goriCheckout(join(dirname(fileURLToPath(import.meta.url)), '..', '..'));
+} catch (e) {
+  if (e instanceof PoolError) die(e.message);
+  throw e;
+}
+
+const server = createServer((req, res) => {
+  let r;
+  try {
+    r = respond(gori, { method: req.method, url: req.url, host: req.headers.host, origin: req.headers.origin });
+  } catch (e) {
+    r = { status: 500, type: 'text/plain; charset=utf-8', body: `${e instanceof PoolError ? e.message : e.stack}\n` };
+  }
+  res.writeHead(r.status, { 'content-type': r.type, 'cache-control': 'no-store', ...(r.allow ? { allow: r.allow } : {}) });
+  res.end(req.method === 'HEAD' ? undefined : r.body);
+});
+server.on('error', (e) => die(e.code === 'EADDRINUSE' ? `ポート ${port} は使われている。--port で別の番号を渡す` : `待ち受けられない: ${e.message}`));
+server.listen(port, '127.0.0.1', () => console.log(`http://127.0.0.1:${server.address().port}/`));

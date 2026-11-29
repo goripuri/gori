@@ -1,0 +1,18 @@
+{
+  "name": "gori",
+  "description": "作業の誤りから学び、手順と判断基準を育てる自己改善ハーネス",
+  "author": {
+    "name": "goripuri"
+  },
+  "skills": [
+    "./knowledge/skills/"
+  ],
+  "hooks": "./tools/hooks/hooks.json",
+  "agents": [
+    "./knowledge/agents/extract-reader.md",
+    "./knowledge/agents/implementer.md",
+    "./knowledge/agents/quality-reviewer.md",
+    "./knowledge/agents/researcher.md",
+    "./knowledge/agents/reviewer.md"
+  ]
+}

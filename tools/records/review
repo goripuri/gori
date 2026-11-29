@@ -1,0 +1,396 @@
+#!/usr/bin/env node
+import { orDie, parseArgs } from '../lib/args.mjs';
+import { spawn, spawnSync } from 'node:child_process';
+import { closeSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { basename, dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { SESSION_ENV, TASK_ID, TASK_ID_FORM, acceptState, acceptText as acceptLines, auditPath, correctionsText, goriDir, parseAudit, resolveRepoDir, reviewRange, taskVerdicts, verdictRow, verdictState, ofKind, QUALITY } from '../lib/audit.mjs';
+import { notReviewable, priorParts, rangeNotReviewable, reviewerLauncher } from '../lib/reviewer-launch.mjs';
+import { isAuto } from '../lib/auto.mjs';
+import { modelFor } from '../lib/models.mjs';
+import { reviewWeight } from '../lib/weight.mjs';
+import { firstLineIn, hasCodeOrTest } from '../lib/test-files.mjs';
+import { PoolError, runGit } from '../lib/pool.mjs';
+import { acceptRef } from '../lib/plan.mjs';
+import { answeredAfter, approvalText } from '../lib/approvals.mjs';
+import { costLine } from '../lib/test-cost.mjs';
+
+const goriRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
+
+const REVIEW_USAGE = '使い方: review --task <作業ID> [--sha <commit>] [--base <commit>] [--e2e <相対パス>]... [--model <名前>] [--repo <dir>] [--dry-run]';
+const { flags, positional: extra } = parseArgs(process.argv.slice(2), { value: ['task', 'sha', 'base', 'model', 'repo'], repeat: ['e2e'], bool: ['dry-run'] }, REVIEW_USAGE);
+flags.dryRun = flags['dry-run'] === true;
+if (extra.length) {
+  console.error(`引数 ${extra.join(' ')} を読めない（フラグの値なら、その前のフラグの綴りを確かめる）\n${REVIEW_USAGE}`);
+  process.exit(2);
+}
+
+const die = (msg, code = 2) => {
+  console.error(msg);
+  process.exit(code);
+};
+
+if (!flags.task || !TASK_ID.test(flags.task)) die(`--task には ${TASK_ID_FORM} の作業 ID を渡す`);
+const task = flags.task;
+const repo = resolveRepoDir(flags.repo, task);
+const sha = runGit(repo, ['rev-parse', '--verify', `${flags.sha ?? 'HEAD'}^{commit}`]);
+if (!sha) die(`${repo}: ${flags.sha ?? 'HEAD'} を commit に解決できない`);
+let audit;
+try {
+  audit = auditPath(repo, task);
+} catch (e) {
+  die(e.message, 2);
+}
+if (!existsSync(audit)) die(`${audit}: 判断の記録が無い。受け入れ基準を決められないのでレビューを依頼できない`);
+
+// モデルはレビューの重さを決めた後に選ぶ（下の reviewWeight）。--model があればそれを使う。
+let model = flags.model;
+
+// 行番号は記録のファイルの物理行（ヘッダが 1 行目）。fix の「行 N を訂正」「行 N を取り下げ」と同じ数え方である。
+const numbered = parseAudit(readFileSync(audit, 'utf8')).slice(1);
+const rows = numbered.map((r) => r.row);
+const start = rows.find((r) => r.type === 'start');
+if (!start) die(`${audit}: start 行が無い`);
+const steps = rows.filter((r) => r.type === 'step');
+const { accepts, fixesOf, withdrawals, corrections, active } = acceptState(numbered);
+if (accepts.length === 0) die(`${audit}: accept 行が無い。受け入れ条件を log add --type accept で記録してからレビューを依頼する`);
+
+// プールの一件か計画の一つの作業から始めた作業は、受け入れ条件を写さず、accept 行に pool:<ID> か plan:<計画ID>#W<n> とだけ書く（skills/decision-log）。
+// レビューのたびに作業中のリポジトリのプールの一件か計画を読み、その時点の受け入れ条件の各行を渡す。受け入れ条件の正本を一か所にするためである。
+// プールと計画は gori のチェックアウトの git の共通ディレクトリの下にあり、本体のチェックアウトの名前で引く（tools/lib/pool.mjs、tools/lib/plan.mjs）。課題の worktree から依頼しても同じものを読む。
+function refOf(what) {
+  try {
+    return acceptRef(goriRoot, repo, what);
+  } catch (e) {
+    if (e instanceof PoolError) die(`accept 行 ${what.trim()} の受け入れ条件を読めない: ${e.message}`);
+    throw e;
+  }
+}
+const acceptText = (r) => acceptLines(r, refOf(r.row.what));
+// fix 行は、accept 行を訂正するか取り下げる（skills/decision-log）。取り下げた accept 行とその訂正は基準に入れず、取り下げた条件として理由とともに知らせる。
+// 途中で方針が変わって要らなくなった条件で、レビュアーが不合格にしないためである。
+if (active.length === 0) die(`${audit}: 受け入れ条件がすべて取り下げられている。今の受け入れ条件を log add --type accept で書き、承認を得てからレビューを依頼する`);
+
+// 受け入れ条件は人間の承認を得てからレビューに出す（config/routing）。最後の受け入れ条件の行か、受け入れ条件を訂正するか取り下げる行より後に、
+// 承認の行（log add --type approval。会話の中からは、引用が最後の人間の入力に含まれるときだけ書ける）が無ければ、レビュアーを起動しない。
+// 受け入れ条件を直すか取り下げた後も承認をもらい直させるのは、直した条件を人間が見ていないままレビューに出さないためである。
+const lastAcceptLine = Math.max(...accepts.map((r) => r.line), ...fixesOf('訂正').map((r) => r.line), ...withdrawals.map((r) => r.line));
+// 受け入れ条件の行がどれも参照で、訂正も取り下げも無いとき、承認の行が無くてもレビュアーを起動する場合がある。
+// 計画の作業（plan:）は、計画が open で作業が todo なら承認済みとする。人間が計画の全体を承認し、plan add がその承認の行を確かめているためである（docs/design.md の「計画」）。
+// プールの一件（pool:）は、無人の作業（GORI_AUTO）に限り、その一件が今も todo なら承認済みとする。人間が一件を todo に上げたことを受け入れ条件の承認として扱う（docs/design.md の「自律起動」）。
+// 担当が条件を足すか直した作業は、人間が見ていない条件を含むので、今までどおり止める。
+function todoApproved() {
+  if (fixesOf('訂正').length || withdrawals.length) return null;
+  const refs = accepts.map((r) => {
+    try {
+      return acceptRef(goriRoot, repo, r.row.what);
+    } catch (e) {
+      if (e instanceof PoolError) return null;
+      throw e;
+    }
+  });
+  if (refs.some((ref) => !ref)) return null;
+  const ok = (ref) => (ref.kind === 'plan' ? ref.approved : isAuto() && ref.status === 'todo');
+  return refs.every(ok) ? refs.map((ref) => ref.ref) : null;
+}
+const autoApproved = todoApproved();
+if (!autoApproved && !numbered.some((r) => r.row.type === 'approval' && r.line > lastAcceptLine)) {
+  die(`${audit}: 行 ${lastAcceptLine}（最後の受け入れ条件か、その訂正か取り下げ）より後に承認の行が無い。受け入れ条件を人間に示して承認を得てから、${join(goriRoot, 'tools', 'records', 'log')} add --task ${task} --type approval --what "<承認された案>" --quote "<承認の言葉>" を書いて依頼し直す（案には番号を振って示し、人間の返事から承認の言葉を切り出して渡す。複数の問いに答えた返事なら全文を渡す）`);
+}
+
+// レビュアーは、承認の行が受け入れ条件の案そのものを承認しているかを確かめる（agents/reviewer）。
+// そのため、承認の引用に、その発言の直前に担当が示したメッセージ（問いと案）を添えて渡す。
+const approvals = numbered.filter((r) => r.row.type === 'approval' && r.line > lastAcceptLine);
+// 承認の行の無い承認を、参照の種類ごとに説明する。計画の作業の参照は <計画ID>#W<n>、プールの一件の参照は <ID> の形である。
+function refApprovalText(refs) {
+  const plans = refs.filter((r) => r.includes('#'));
+  const pools = refs.filter((r) => !r.includes('#'));
+  const out = [];
+  if (pools.length) out.push(`無人の作業である。承認の行は無い。人間がプールの一件（${pools.join('、')}）を todo に上げたことを、その受け入れ条件の承認として扱う（docs/design.md の「自律起動」）。一件が todo であることと、受け入れ条件の行がその一件を指す行だけであることは、道具が確かめた。`);
+  if (plans.length) out.push(`承認の行は無い。受け入れ条件の行は計画の作業（${plans.join('、')}）を指す行だけで、人間が計画の全体を承認している。計画が open で作業が todo であることと、計画を置いたときに計画の作業の記録に承認の行があったことは、道具が確かめた（docs/design.md の「計画」）。`);
+  return `${out.join('\n')}承認の行が無いことを理由に不合格にしない。`;
+}
+const approvalSection = autoApproved && approvals.length === 0 ? refApprovalText(autoApproved) : approvals.map(approvalText).join('\n');
+
+// 受入基準を読めなければ、レビュアーを起動する前に止まる。
+const acceptSection = active.map(acceptText).join('\n');
+const withdrawnSection = withdrawals.length ? `
+## 取り下げた条件（基準ではない）
+作業の途中で取り下げた受け入れ条件で、合否の基準にしない。
+${withdrawals.map((w) => `${acceptText(accepts.find((a) => a.line === w.target))}\n  取り下げ（行 ${w.line}）: ${w.row.what}`).join('\n')}
+作業の目的と受け入れ基準が食い違うときは、受け入れ基準を優先する。
+` : '';
+
+const retry = `review --task ${task}`;
+const blocked = notReviewable({ repo, sha, goriRoot, task, retry });
+if (blocked) die(blocked);
+
+// 範囲は、起点（--base の指定、無ければ workBase）から sha までである（tools/lib/audit.mjs の reviewRange）。
+const { base, how, changed } = orDie(() => reviewRange(repo, start, sha, flags.base));
+
+// 消し残しの名前と、テストの無いコードの変更は、レビュアーを起動する前に止める。品質のレビューの依頼も同じ検査を掛ける（tools/lib/reviewer-launch.mjs の rangeNotReviewable）。
+// 自己点検の行より先に見る。直して commit し直すと、点検もし直しになるためである。
+const firstLineOf = firstLineIn(repo, [sha, base]);
+const rangeBlocked = rangeNotReviewable({ repo, sha, base, changed, firstLineOf, noTest: numbered.some((r) => r.row.type === 'no-test'), goriRoot, task, retry });
+if (rangeBlocked) die(rangeBlocked);
+
+// テストと道具を変えた範囲では、全体のテストの CPU 秒の前後を一行で出す（docs/design.md の「テストの費用の上限」）。
+const cost = costLine({ repo, recordsDir: goriDir(repo), base, sha, changed });
+if (cost) console.error(cost);
+
+// --e2e のスクリプトは、レビューする commit にあるものだけを受け付ける。無ければレビュアーを起動しない。
+const e2eScripts = flags.e2e ?? [];
+// スクリプトの一行目の shebang の解釈器（bash、sh、zsh）と、その後ろの引数（#!/bin/bash -e の -e、#!/usr/bin/env -S zsh -f の -f）。
+// shebang が無ければ bash。知らない解釈器なら null。env の後ろの - で始まる語（-S など）は env の引数なので、解釈器の名前の前では読み飛ばす。
+const E2E_SHELLS = ['bash', 'sh', 'zsh'];
+function e2eInterpreter(firstLine) {
+  if (!firstLine.startsWith('#!')) return { cmd: 'bash', args: [] };
+  const words = firstLine.slice(2).trim().split(/\s+/).filter(Boolean);
+  let rest = words.slice(1);
+  let name = basename(words[0] ?? '');
+  if (name === 'env') {
+    const i = rest.findIndex((w) => !w.startsWith('-'));
+    name = i < 0 ? '' : basename(rest[i]);
+    rest = i < 0 ? [] : rest.slice(i + 1);
+  }
+  return E2E_SHELLS.includes(name) ? { cmd: name, args: rest } : null;
+}
+const e2eShell = new Map();
+for (const sc of e2eScripts) {
+  if (!sc || sc.startsWith('/') || sc.split('/').includes('..')) die(`--e2e ${sc}: リポジトリからの相対パスで渡す`);
+  const ty = spawnSync('git', ['-C', repo, 'cat-file', '-t', `${sha}:${sc}`], { encoding: 'utf8' });
+  if (ty.status !== 0 || ty.stdout.trim() !== 'blob') die(`--e2e ${sc}: commit ${sha} にこのスクリプトが無い。レビュアーを起動しない`);
+  const firstLine = (spawnSync('git', ['-C', repo, 'show', `${sha}:${sc}`], { encoding: 'utf8' }).stdout ?? '').split('\n')[0].replace(/\r$/, '');
+  const shell = e2eInterpreter(firstLine);
+  if (!shell) die(`--e2e ${sc}: shebang「${firstLine}」の解釈器は知らない（bash、sh、zsh だけ）。レビュアーを起動しない`);
+  e2eShell.set(sc, shell);
+}
+// レビューの重さ。範囲の差分のファイルから道具が決め、軽ければ reviewer-light のモデルで、確かめる範囲を絞って依頼する。
+const { weight, reason: weightReason } = reviewWeight(changed, { e2e: e2eScripts.length > 0 });
+// テストを選ぶ入口（tests/run.sh --changed。選び方は tests/lib/select.mjs）を持つリポジトリでは、通常のレビューのテストを範囲の差分に関わるものに絞らせる。
+// テストの全体は作業者が受け入れの前に通すので、レビュアーが全体を走らせると同じ確認を二度することになる。
+const selectsTests = spawnSync('git', ['-C', repo, 'cat-file', '-e', `${sha}:tests/lib/select.mjs`]).status === 0;
+// 有効な受け入れ基準のそれぞれ。E2E を名指す基準で止まるとき、accept 行は「行 N」、pool:<ID> と plan:<計画ID>#W<n> の行は展開した条件 k ごとに「行 N#k」で指す。
+const criteria = active.flatMap((a) => {
+  const ref = refOf(a.row.what);
+  return ref ? ref.items.map((text, i) => ({ at: `行 ${a.line}#${i + 1}`, text })) : [{ at: `行 ${a.line}`, text: a.row.what }];
+});
+// 受け入れ基準が E2E を名指している（e2e の語を含む。大文字と小文字は区別しない）のに --e2e が一つも無い依頼は、レビュアーを起動しない。
+// レビュアーのサンドボックスの中では docker やブラウザや claude を動かす E2E を走らせられず、確認できずになって往復が一回増えるためである（学び judge-sandbox-unverifiable）。
+// 例外は、判断の記録に E2E を走らせない理由の行（log add --type no-e2e --why）があるときだけである。
+// 自己点検の行より先に見る。止まる理由を早く示すためである。
+if (e2eScripts.length === 0 && !numbered.some((r) => r.row.type === 'no-e2e')) {
+  const named = criteria.filter((c) => /e2e/i.test(c.text));
+  if (named.length) {
+    die(`${audit}: 受け入れ基準が E2E を名指しているが、--e2e が渡されていない。レビュアーのサンドボックスの中では E2E を走らせられず、確認できずになるので、レビュアーを起動しない。当たった基準:\n${named.map((c) => `  - ${c.at}: ${c.text}`).join('\n')}\nサンドボックスの外で走らせる E2E のスクリプトを渡して依頼し直す:\n  review --task ${task} --e2e <相対パス>\nE2E を走らせる必要が無い基準（スクリプトを消す、文書で触れるだけ、など）なら、理由を残してから review --task ${task} で依頼し直す:\n  ${join(goriRoot, 'tools', 'records', 'log')} add --task ${task} --type no-e2e --why '<E2E を走らせない理由>'`);
+  }
+}
+// 担当の自己点検の行（log add --type check）がそろっていなければ、レビュアーを起動しない。
+// 数えるのは、レビューする commit の SHA を result に持つ行だけで、点検の後に commit したら点検し直す。
+// 要る指し: 最後の承認の行（「承認」。無人の承認では要らない）、範囲の差分が .md を変えるときの「文書」。
+// 受け入れ基準ごとの点検の行は求めない。同じ基準を同じ確かめ方でレビュアーが確かめるためである（docs/design.md）。
+{
+  const needed = [];
+  if (!autoApproved) needed.push('承認');
+  if (changed.some((f) => /\.md$/i.test(f))) needed.push('文書');
+  const done = new Set(numbered.filter((r) => r.row.type === 'check' && r.row.result === sha && r.row.evidence && r.row.evidence !== '-').map((r) => r.row.what));
+  const missing = needed.filter((c) => !done.has(c));
+  if (missing.length) {
+    const logTool = join(goriRoot, 'tools', 'records', 'log');
+    die(`${audit}: commit ${sha} の自己点検の行（check 行）が欠けている。レビュアーを起動しない。欠けた指し:\n${missing.map((c) => `  - ${c}`).join('\n')}\n実物で点検してから、欠けた指しごとに書く（点検の後に commit したら、点検し直す）:\n  ${logTool} add --task ${task} --type check --criterion '<指し>' --evidence '<コマンドと出力の要点>'\n指し: 「承認」は最後の承認の行が案そのものを承認していること、「文書」は差分が .md に書いた値、件数、振る舞いを実物と照らしたこと`);
+  }
+}
+// コードかテストのファイルを変えた差分は、その commit に品質のレビューの合格が無ければ、レビュアーを起動しない（docs/design.md の「品質のレビュー」）。
+// 順序を道具が守るためである。担当は、自己点検、品質、受け入れの順に進める（criteria/done）。
+// 品質の指摘への直しは振る舞いを壊しうるので、受け入れのレビューは、品質に合格した commit を見る。
+if (hasCodeOrTest(changed, firstLineOf)) {
+  const quality = verdictState(repo, task, sha, audit, QUALITY);
+  if (quality.code !== 0) die(`commit ${sha} に品質のレビューの合格が無い（${quality.state}: ${quality.reason}）。レビュアーを起動しない。先に品質のレビューを依頼する:\n  ${join(goriRoot, 'tools', 'records', 'quality-review')} --task ${task}${flags.base ? ` --base ${flags.base}` : ''}`);
+}
+if (!model) {
+  try {
+    model = modelFor(goriRoot, weight === 'light' ? 'reviewer-light' : 'reviewer');
+  } catch (e) {
+    die(e.message);
+  }
+}
+const e2eName = (sc) => sc.replace(/\//g, '__');
+const E2E_TIMEOUT_SEC = Number(process.env.GORI_E2E_TIMEOUT_SEC || 1800);
+
+// 同じ作業のいちばん新しいレビュー結果が不合格か確認できずなら、その指摘を依頼文に渡す。直したか、足りなかった材料が今回あるかを先に確かめさせ、同じ不足で回数を重ねないためである。
+// 渡すのはレビュアー（か端末の人間）が記録した受け入れのレビュー結果で、作業者の主張ではない。品質のレビュー結果は渡さない（読み方は tools/lib/audit.mjs の taskVerdicts）。
+// 合否の決め方は verdictState のままで、ここは依頼文の材料にするだけである。
+const history = taskVerdicts(repo, task);
+const last = history.at(-1);
+const prior = (last?.result === 'fail' || last?.result === 'unverified') && Array.isArray(last.findings) && last.findings.length ? last : null;
+
+// 同じ結果が続いたら、次のレビュアーを起動せずに止まり、人間に報告させる（docs/design.md）。
+// 確認できずは二回で止まる。材料を足しても確かめられない基準は、人間が自分で確かめるか、受け入れ条件を見直すかを決める。
+// 不合格は三回で止まる。直しても通らない往復が続くときは、受け入れ条件かやり方を人間と見直す。
+// 数えるのは、人間が新しく答えた承認の行より後のレビュー結果だけである。人間が会話で答え、その発言が承認の行に残れば、数え直してもう一度依頼できる。
+// 新しく答えたかの決め方は tools/lib/approvals.mjs の answeredAfter が持つ。
+// 順序は判断の記録の行の順で決める（レビュー結果の行は、取り込みのたびに足される）。
+const STREAK_LIMITS = [
+  { result: 'unverified', limit: 2, label: '確認できず', ask: '確かめられなかった基準を人間が自分で確かめるか、受け入れ条件を見直すかを決めてもらう' },
+  { result: 'fail', limit: 3, label: '不合格', ask: '指摘と直した内容を示し、受け入れ条件を見直すか、やり方を変えるか、このまま続けるかを決めてもらう' },
+];
+// 品質のレビュー結果の行は数えない。品質の不合格には、指摘への人間の答え（quality-answer）の道がある。
+const verdictRows = numbered.filter((r) => {
+  const v = verdictRow(r.row);
+  return v !== null && ofKind(v);
+});
+const lastApprovalLine = numbered.findLast((r) => r.row.type === 'approval' && answeredAfter(r, verdictRows))?.line ?? 0;
+const sinceApproval = verdictRows.filter((r) => r.line > lastApprovalLine).map((r) => verdictRow(r.row).result);
+const streak = STREAK_LIMITS.find((k) => sinceApproval.length >= k.limit && sinceApproval.slice(-k.limit).every((x) => x === k.result));
+if (streak) {
+  const findings = (last.findings ?? []).map((f) => String(f).replace(/\s*\n\s*/g, ' ')).join(' / ');
+  console.log(`${streak.label}: この作業のレビューは ${streak.limit} 回続けて${streak.label}だった。次のレビュアーを起動しない。止まって人間に報告し、${streak.ask}。人間が会話で新しく答えたら、その発言を ${join(goriRoot, 'tools', 'records', 'log')} add --task ${task} --type approval --quote '<人間の発言の引用>' で承認の行に残すと、review --task ${task} でもう一度依頼できる: ${findings}`);
+  process.exit(4);
+}
+const pp = prior ? priorParts(prior, sha) : null;
+const priorSection = !prior ? '' : prior.result === 'fail' ? `
+## 前回のレビュー結果（不合格）
+この作業の前回のレビュー（${pp.who}）は不合格で、次の指摘があった。作業者の主張ではなく、レビュー結果の記録である。
+${pp.list}
+まず、指摘のそれぞれが直ったかを確かめる。${pp.since}
+そのうえで、受け入れ基準のすべてを、前回の指摘に限らず確かめる。
+` : `
+## 前回のレビュー結果（確認できず）
+この作業の前回のレビュー（${pp.who}）は、確かめる手段の無い基準があるとして確認できずだった。作業者の主張ではなく、レビュー結果の記録である。
+${pp.list}
+まず、そこで足りなかった材料が今回あるかを確かめ、あればその基準を確かめる。${pp.since}
+そのうえで、受け入れ基準のすべてを、前回の指摘に限らず確かめる。
+`;
+
+const verdictTool = join(goriRoot, 'tools', 'records', 'verdict');
+const makePrompt = (e2eSection) => `あなたはレビュアーである。次の依頼を、この文章だけを頼りに実行すること。
+
+## 目的
+作業 ${task} の commit ${sha} の合否をレビューする。
+
+## 範囲
+\`git diff ${base}..${sha}\` の変更と、その commit の時点の作業ツリー（現在のディレクトリ）が対象である。起点 ${base} は ${how}である。
+
+## 受け入れ基準
+作業者が記録した受け入れ条件（行番号は判断の記録の行）:
+${acceptSection}
+${correctionsText(corrections)}これらを満たしていることを、条件ごとに実物で確かめる。
+
+## 人間の承認
+最後の受け入れ条件より後に記録された承認:
+${approvalSection}
+${autoApproved && approvals.length === 0 ? '' : '返事が上の受け入れ基準の案を承認しているかと、直前のメッセージで尋ねた問いのうち案や受け入れ基準を左右する問いに答えがあるかを確かめる。案に関わらない問いに答えが無いことでは不合格にしない（agents/reviewer）。\n'}${withdrawnSection}
+## 作業の目的と手順
+作業の目的: ${start.what}
+${steps.length ? `作業の手順書の手順:\n${steps.map((s) => `${s.step}. ${s.what}`).join('\n')}\n` : ''}${priorSection}
+## 検証方法
+${weight === 'light' ? `この commit は、振る舞いに効かない文書だけを変えた軽い変更である（${weightReason}）。
+テストを全部は走らせない。差分が書いた事実（設定の値、件数、振る舞い、パスや名前）を、その設定や実装を読むか実物を数えて照らし、受け入れ基準を確かめる。
+作業者の報告や commit メッセージの主張は信じず、自分で確かめる。
+` : `実物を動かして確かめる。${selectsTests ? 'テストは `tests/run.sh --changed` を一度だけ走らせる。出力は `$TMPDIR` の下のファイルに受け、Bash の timeout に 600000 を渡す。出力を読むときと読み直すときは、そのファイルを読み、走らせ直さない。範囲の差分のファイルに関わるテストだけが選ばれ、全体に倒すファイルがあれば全体が走る。知識ファイルだけの変更では、同じ中身で全体が通った記録を道具が見つければ、全体を走らせず、そう出力する。その出力は、その中身で全体のテストが通った証拠として使ってよく、引数なしの `tests/run.sh` で走らせ直さない。テストの全体は、作業者が受け入れの前に通している。' : 'テストがあれば走らせ、出力を読む。'}
+作業者の報告や commit メッセージの主張は信じず、自分で再現する。
+読むだけで済ませず、変更が目的どおりに振る舞うことを、実際のコマンドの出力で示す。
+`}${e2eSection}
+## 禁止事項
+ファイルを編集しない。commit しない。push しない。
+この作業ツリーは使い捨てだが、元のリポジトリには書き込まない（書き込めないようになっている）。レビュー結果は \`verdict record\` が受け取り口に書き、review が確かめてから元のリポジトリに取り込む。
+
+## 報告の形式
+最後に必ず次のコマンドを一度だけ実行して、レビュー結果を記録する。
+
+\`\`\`
+${verdictTool} record --task ${task} --sha ${sha} --model ${model} --result pass --evidence "<実行したコマンドと、その出力の要点>" [--suggest "<直すことを勧める指摘>"]
+${verdictTool} record --task ${task} --sha ${sha} --model ${model} --result fail --finding "<満たしていない基準と、何が足りないか>" --evidence "<試したコマンドとその出力、または読んだファイルと行>"
+${verdictTool} record --task ${task} --sha ${sha} --model ${model} --result unverified --finding "<確かめられなかった基準と、何があれば確かめられるか>" --evidence "<試したコマンドとその出力、確かめられた基準の証拠>"
+\`\`\`
+
+pass には evidence を一つ以上、fail と unverified には finding と evidence をそれぞれ一つ以上付ける。それぞれ \`--evidence\`、\`--finding\`、\`--suggest\` は複数回書ける。
+不合格にするのは、受け入れ基準を一つでも満たさないとき、変更が既存の振る舞い（テスト、ほかの道具、文書が拠り所にする名前）を壊すとき、人間の承認が無いとき、差分が文書に書いた値、件数、振る舞いが実物と食い違うとき、振る舞いを変えたのに、その振る舞いを確かめるテストが差分に無いとき（判断の記録の no-test 行に、テストを書かない理由がある場合を除く）である（agents/reviewer）。
+それ以外の、受け入れ基準の外の気づきや改善の提案では不合格にせず、pass に \`--suggest\` で添える。pass には \`--finding\` を付けない。
+確かめきれない基準が一つでもあれば、pass にしない。
+満たしていない基準が一つでもあれば fail にする。満たしていない基準が無く、確かめる手段の無い基準が残るときだけ unverified にする。手段が無いと決める前に、読む、動かす、サンドボックスの中でできる別の確かめ方を試す。
+記録したら、レビュー結果とその理由を数行で答える。
+`;
+
+// review がサンドボックスの外で実行した E2E の節。レビュアーのサンドボックスの中では claude を起動する E2E を走らせられないので、道具が代わりに走らせた結果を渡す。
+function e2eSectionOf(results) {
+  if (results.length === 0) return '';
+  const items = results.map((x) => `- スクリプト: ${x.script}
+  - 終了コード: ${x.code === null ? 'なし' : x.code}${x.timedOut ? `（時間の上限 ${E2E_TIMEOUT_SEC} 秒を超えたため止めた）` : ''}${x.pending ? '（--dry-run のため未実行）' : ''}
+  - 所要時間: ${x.pending ? '—' : `${x.seconds.toFixed(1)} 秒`}
+  - 全出力（標準出力と標準エラー）のファイル: ${x.logPath}
+  - この commit でのスクリプトの差分: \`git diff ${base}..${sha} -- ${x.script}\``).join('\n');
+  return `
+## review がサンドボックスの外で実行した E2E
+次の E2E は、レビュアーの中では走らせられない（API への通信が拒まれる）ので、review がレビューする commit ${sha} の別の一時 worktree で、サンドボックスの外で、スクリプトの shebang の解釈器（無ければ bash）で \`<解釈器> <スクリプト>\` として走らせた。作業者の自己申告ではなく、道具の実行結果である。
+${items}
+これを次のとおり扱う。
+- 全出力のファイルを Read で読み、受け入れ基準に関わる検査項目が実際に実行されて通っているかを、出力から自分で判断する。終了コードが 0 でも、出力を読まずに通ったとはしない。時間の上限で止まった、または終了コードが 0 以外なら、その事実を踏まえてレビューする。
+- スクリプトはこの commit で作業者が書き換えられる。差分が空でなければ、上の \`git diff\` を実行して読み、検査として妥当か（検査項目を減らす、失敗を握りつぶす、期待値を緩めるなど、レビューを甘くする変更が無いか）を確かめる。甘くする変更があれば pass にしない。
+- E2E の結果を、受け入れ基準を満たす証拠の一つとして evidence に書くときは、読んだ出力の該当部分を引く。
+`;
+}
+
+// レビュアーの起動と結果の受け取りは、共通の部品（tools/lib/reviewer-launch.mjs）が持つ。
+const launcher = orDie(() => reviewerLauncher({ repo, goriRoot, agent: 'gori:reviewer', model }));
+const { insideRepo } = launcher;
+console.log(`レビューの重さ: ${weight}（${weightReason}）。モデル: ${model}`);
+
+if (flags.dryRun) {
+  const pend = e2eScripts.map((sc) => ({ script: sc, pending: true, code: null, seconds: 0, logPath: join(launcher.tmpWt, '.gori-e2e', `${e2eName(sc)}.log`) }));
+  const list = e2eScripts.length ? `# 実行する E2E（サンドボックスの外で、レビュアーを起動する前に実行する。--dry-run では実行しない）\n${e2eScripts.map((x) => `- ${x}`).join('\n')}\n\n` : '';
+  console.log(`${list}${launcher.describe(makePrompt(e2eSectionOf(pend)))}`);
+  process.exit(0);
+}
+
+// レビューする commit の別の一時 worktree で、サンドボックスの外で、スクリプトの shebang の解釈器（bash、sh、zsh。無ければ bash）で <解釈器> <スクリプト> を走らせる。作業者の作業ツリーもレビュアーの worktree も使わない。
+// この worktree も作業リポジトリの worktree なので、スクリプトがその中で記録の道具を呼ぶと、作業リポジトリの記録（gori のチェックアウトの .git/gori/repos/<名前>/）に書く。
+// E2E は一時リポジトリの中で道具を呼び、GORI_ROOT で一時の gori のチェックアウトを指して、本物の記録に書かない。
+// 作業者の身元や作業リポジトリを引き継がないよう環境を掃除し、時間の上限で process group ごと止める。出力はファイルに直接書く。
+async function runE2E(script, judgeWt) {
+  const dir = mkdtempSync(join(tmpdir(), 'gori-e2e-'));
+  const logDir = join(judgeWt, '.gori-e2e');
+  mkdirSync(logDir, { recursive: true });
+  const logPath = join(logDir, `${e2eName(script)}.log`);
+  try {
+    if (insideRepo(dir)) throw new Error(`${dir}: 一時ディレクトリが作業リポジトリか gori のチェックアウト、またはその git の共通ディレクトリの中にある`);
+    const add = spawnSync('git', ['-C', repo, 'worktree', 'add', '--detach', dir, sha], { encoding: 'utf8' });
+    if (add.status !== 0) throw new Error(`E2E 用の worktree を作れない: ${add.stderr.trim()}`);
+    const env = { ...process.env };
+    for (const k of Object.keys(env)) if (k.startsWith('GIT_')) delete env[k];
+    for (const k of [...SESSION_ENV, 'GORI_WORK_REPO', 'GORI_VERDICT_OUTBOX']) delete env[k];
+    const fd = openSync(logPath, 'w');
+    const t0 = Date.now();
+    const res = await new Promise((done) => {
+      const child = spawn(e2eShell.get(script)?.cmd ?? 'bash', [...(e2eShell.get(script)?.args ?? []), script], { cwd: dir, env, stdio: ['ignore', fd, fd], detached: true });
+      let timedOut = false;
+      const timer = setTimeout(() => {
+        timedOut = true;
+        try { process.kill(-child.pid, 'SIGKILL'); } catch { /* 既に終わっている */ }
+      }, E2E_TIMEOUT_SEC * 1000);
+      child.on('error', (e) => { clearTimeout(timer); done({ code: null, timedOut, error: e.message }); });
+      child.on('close', (code, signal) => { clearTimeout(timer); done({ code: timedOut ? null : code ?? null, timedOut, signal }); });
+    });
+    closeSync(fd);
+    const seconds = (Date.now() - t0) / 1000;
+    const note = res.timedOut ? `\n[review] 時間の上限 ${E2E_TIMEOUT_SEC} 秒を超えたため止めた\n` : res.error ? `\n[review] 起動できない: ${res.error}\n` : res.signal ? `\n[review] シグナル ${res.signal} で終わった\n` : '';
+    if (note) writeFileSync(logPath, readFileSync(logPath, 'utf8') + note);
+    const copyDir = join(goriDir(repo, { write: true }), 'reviews');
+    mkdirSync(copyDir, { recursive: true });
+    copyFileSync(logPath, join(copyDir, `${task}-${sha.slice(0, 12)}-e2e-${e2eName(script)}-${Date.now()}.log`));
+    return { script, code: res.code, timedOut: res.timedOut, seconds, logPath };
+  } finally {
+    spawnSync('git', ['-C', repo, 'worktree', 'remove', '--force', dir], { encoding: 'utf8' });
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+process.exit(await launcher.run({
+  task, sha, audit, weight, base,
+  prompt: async (wt) => {
+    const e2eResults = [];
+    for (const sc of e2eScripts) e2eResults.push(await runE2E(sc, wt));
+    return makePrompt(e2eSectionOf(e2eResults));
+  },
+}));

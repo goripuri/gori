@@ -1,0 +1,30 @@
+#!/usr/bin/env node
+// WorktreeCreate のフック。Claude Code が worktree を用意するとき（CLI の --worktree と EnterWorktree、デスクトップ版の Worktree）に、既定の作り方の代わりに呼ばれる。
+// 標準入力の JSON の name と cwd を読み、tools/repo/worktree --name に渡して、標準出力の最終行に worktree の絶対パスだけを出す（H-E12）。
+// 置き場所と起点は tools/repo/worktree が決める。このフックは作り方を持たない。作業 ID の形の名前は、作業 ID を渡したときと同じに扱われる。
+// 作れなければ、理由を標準エラーに出して 0 以外で終わる。Claude Code は既定の作り方に逃げず、worktree の作成を失敗にする。
+// このフックは設定ファイルの一か所だけに置く。プラグインの hooks.json には置かない。プラグインのフックはデスクトップ版の Worktree で呼ばれず、両方に置くと worktree が二つ作られるためである。
+import { spawnSync } from 'node:child_process';
+import { readFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const fail = (msg) => {
+  console.error(`worktree-create: ${msg}`);
+  process.exit(1);
+};
+let input;
+try {
+  input = JSON.parse(readFileSync(0, 'utf8'));
+} catch (e) {
+  fail(`標準入力を JSON として読めない: ${e.message}`);
+}
+const { name, cwd } = input ?? {};
+if (typeof name !== 'string' || !name) fail('入力に name が無い');
+if (typeof cwd !== 'string' || !cwd) fail('入力に cwd が無い');
+const tool = join(dirname(fileURLToPath(import.meta.url)), '..', 'repo', 'worktree');
+const r = spawnSync(tool, ['--name', name], { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'inherit'] });
+if (r.error) fail(`${tool} を起動できない: ${r.error.message}`);
+const dir = /^WORKTREE_DIR=(.+)$/m.exec(r.stdout ?? '')?.[1];
+if (r.status !== 0 || !dir) fail(`worktree を作れなかった（名前 ${name}、場所 ${cwd}、終了コード ${r.status}）`);
+console.log(dir);

@@ -1,0 +1,19 @@
+{
+  "hooks": {
+    "SessionStart": [
+      {
+        "matcher": "startup|resume|clear|compact",
+        "hooks": [
+          { "type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}/tools/hooks/session-start\" routing" },
+          { "type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}/tools/hooks/session-start\" criteria" },
+          { "type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}/tools/hooks/session-start\" procedures" }
+        ]
+      }
+    ],
+    "SessionEnd": [
+      {
+        "hooks": [{ "type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}/tools/hooks/session-end\"" }]
+      }
+    ]
+  }
+}

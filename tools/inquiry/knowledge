@@ -1,0 +1,78 @@
+#!/usr/bin/env node
+// 問い合わせ対応で溜める知識のファイルを書き、最後に下書きに使った日を書き換える。設計は docs/inquiry.md「知識のファイル」にある。
+// 話題ごとに一つのファイルにし、書くたびに本文を置き換える。追記で膨らませないためである。
+// 上限を超える書き込みは断る。後から刈る仕組みだけでは、刈り込みが人間の仕事として残るためである。
+// 近い話題のファイルが既に無いかは、道具は見ない。話題が同じかは名前では決まらず、呼ぶ側が中身を読んで決める。
+import { existsSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { parseArgs } from '../lib/args.mjs';
+import { charCount, CONFIG_PATH, DATES_HEADING, knowledgeSettings, lastUsedOf, NOT_USED, renderKnowledge, SOURCES_HEADING, withLastUsed } from '../lib/inquiry.mjs';
+
+const USAGE = `使い方:
+  knowledge write --topic <話題> --source <根拠の出どころ>（繰り返せる） [--verified <YYYY-MM-DD>] [--config <設定のファイル>] < 本文
+    置き場の <話題>.md を書く。既にあれば、本文、出どころ、確かめた日を置き換える。最終行に FILE=<絶対パス> を出す
+  knowledge used --topic <話題> [--config <設定のファイル>]
+    <話題>.md の、最後に下書きに使った日を今日にする
+  置き場と上限は設定（既定は ${CONFIG_PATH}）から読む。
+終了コード: 0 成功、1 断った（上限を超える、used の対象が無いか形が崩れている）、2 使い方の誤り、3 設定が欠けている`;
+
+const die = (msg, code) => {
+  console.error(msg);
+  process.exit(code);
+};
+const [command, ...rest] = process.argv.slice(2);
+if (command !== 'write' && command !== 'used') die(USAGE, 2);
+const { flags, positional } = parseArgs(rest, { value: ['topic', 'verified', 'config'], repeat: ['source'] }, USAGE);
+if (positional.length > 0 || flags.topic === undefined) die(USAGE, 2);
+const topic = flags.topic.trim();
+// 話題はそのままファイルの名前になる。置き場の外や隠しファイルを指す名前は断る。
+if (topic === '' || /[/\\\n]/.test(topic) || topic.startsWith('.')) die(`knowledge: 話題 ${flags.topic} は使えない（空、/ や \\ や改行を含む、. で始まる）`, 2);
+
+const root = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
+let settings;
+try {
+  settings = knowledgeSettings(flags.config ?? join(root, CONFIG_PATH), homedir());
+} catch (e) {
+  die(`knowledge: ${e.message}`, 3);
+}
+if (!existsSync(settings.dir) || !statSync(settings.dir).isDirectory()) die(`knowledge: 置き場のフォルダ ${settings.dir} が無い。作るか、設定を直す`, 3);
+const file = join(settings.dir, `${topic}.md`);
+const now = new Date();
+const today = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+// 途中まで書いたファイルを残さないよう、隣の一時ファイルに書いてから置き換える。
+const replace = (text) => {
+  const tmp = join(settings.dir, `.${topic}.tmp-${process.pid}`);
+  try {
+    writeFileSync(tmp, text);
+    renameSync(tmp, file);
+  } catch (e) {
+    rmSync(tmp, { force: true });
+    die(`knowledge: ${file} を書けない: ${e.message}`, 1);
+  }
+};
+
+if (command === 'used') {
+  if (flags.source.length > 0 || flags.verified !== undefined) die(USAGE, 2);
+  if (!existsSync(file)) die(`knowledge: ${file} が無い`, 1);
+  const next = withLastUsed(readFileSync(file, 'utf8'), today);
+  if (next === undefined) die(`knowledge: ${file} に「${DATES_HEADING}」の節の「- 最後に下書きに使った日：」の行が無い。形を直す`, 1);
+  replace(next);
+} else {
+  const sources = flags.source.map((s) => s.trim());
+  if (sources.length === 0) die('knowledge: 根拠の出どころ（--source）が一つも無い', 2);
+  if (sources.some((s) => s === '' || s.includes('\n'))) die('knowledge: 根拠の出どころが空か、改行を含む', 2);
+  const verified = flags.verified ?? today;
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(verified)) die(`knowledge: 確かめた日 ${verified} が YYYY-MM-DD の形でない`, 2);
+  const body = readFileSync(0, 'utf8');
+  if (body.trim() === '') die('knowledge: 本文（標準入力）が空である', 2);
+  const lines = body.split('\n').map((l) => l.trimEnd());
+  if (lines.includes(SOURCES_HEADING) || lines.includes(DATES_HEADING)) die(`knowledge: 本文に「${SOURCES_HEADING}」か「${DATES_HEADING}」の見出しがある。道具が足す節と区別できない`, 2);
+  const lastUsed = (existsSync(file) ? lastUsedOf(readFileSync(file, 'utf8')) : undefined) || NOT_USED;
+  const text = renderKnowledge({ topic, body, sources, verified, lastUsed });
+  const length = charCount(text);
+  if (length > settings.limit) die(`knowledge: 書いたあとの長さが ${length} 文字で、上限の ${settings.limit} 文字を超える。本文を今の正しい内容だけに縮めるか、話題を分ける。ファイルは変えていない`, 1);
+  replace(text);
+}
+console.log(`FILE=${file}`);

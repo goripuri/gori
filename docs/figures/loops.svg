@@ -1,0 +1,66 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 500" font-family="Hiragino Sans, Noto Sans CJK JP, sans-serif" font-size="16" fill="#1f2933">
+  <defs>
+    <marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#7b8794"/></marker>
+  </defs>
+  <rect width="1280" height="500" fill="#ffffff"/>
+
+  <!-- 実行ループ -->
+  <rect x="20" y="24" width="1240" height="176" rx="14" fill="#f5f7fa"/>
+  <text x="45" y="60" font-size="17" font-weight="600">実行ループ</text>
+  <g stroke="#cbd2d9" fill="#ffffff" stroke-width="1.5">
+    <rect x="45" y="108" width="170" height="64" rx="10"/>
+    <rect x="249" y="108" width="170" height="64" rx="10"/>
+    <rect x="657" y="108" width="170" height="64" rx="10"/>
+    <rect x="861" y="108" width="170" height="64" rx="10"/>
+    <rect x="1065" y="108" width="170" height="64" rx="10"/>
+  </g>
+  <rect x="453" y="108" width="170" height="64" rx="10" fill="#eff6ff" stroke="#2563eb" stroke-width="1.5"/>
+  <g text-anchor="middle">
+    <text x="130" y="146">依頼</text>
+    <text x="334" y="146">手順書を選ぶ</text>
+    <text x="538" y="146">人間が承認</text>
+    <text x="742" y="146">実装と検証</text>
+    <text x="946" y="146">レビュー</text>
+    <text x="1150" y="146">取り込み</text>
+  </g>
+  <g stroke="#7b8794" stroke-width="1.6" fill="none" marker-end="url(#a)">
+    <path d="M215 140H247"/><path d="M419 140H451"/><path d="M623 140H655"/><path d="M827 140H859"/><path d="M1031 140H1063"/>
+    <path d="M946 108C946 66 742 66 742 106"/>
+  </g>
+  <text x="844" y="66" text-anchor="middle" font-size="13" fill="#52606d">不合格</text>
+
+  <!-- 改善ループ -->
+  <rect x="20" y="340" width="1240" height="136" rx="14" fill="#f5f7fa"/>
+  <text x="45" y="414" font-size="17" font-weight="600">改善ループ</text>
+  <g stroke="#cbd2d9" fill="#ffffff" stroke-width="1.5">
+    <rect x="249" y="376" width="170" height="64" rx="10"/>
+    <rect x="657" y="376" width="170" height="64" rx="10"/>
+    <rect x="861" y="376" width="170" height="64" rx="10"/>
+  </g>
+  <rect x="453" y="376" width="170" height="64" rx="10" fill="#eff6ff" stroke="#2563eb" stroke-width="1.5"/>
+  <g text-anchor="middle">
+    <text x="946" y="414">誤りを事例にする</text>
+    <text x="742" y="414">学びを起票</text>
+    <text x="538" y="414">人間が選ぶ</text>
+    <text x="334" y="414">gori を直す</text>
+  </g>
+  <g stroke="#7b8794" stroke-width="1.6" fill="none" marker-end="url(#a)">
+    <path d="M861 408H829"/><path d="M657 408H625"/><path d="M453 408H421"/>
+  </g>
+
+  <!-- ループをつなぐ矢印 -->
+  <g stroke="#7b8794" stroke-width="1.6" fill="none" stroke-dasharray="6 5">
+    <path d="M538 172V270H946"/>
+    <path d="M946 172V374" marker-end="url(#a)"/>
+    <path d="M334 376V174" marker-end="url(#a)"/>
+  </g>
+  <g font-size="13" fill="#52606d">
+    <text x="550" y="260">訂正</text>
+    <text x="958" y="260">不合格</text>
+    <text x="322" y="276" text-anchor="end">次の作業から効く</text>
+  </g>
+
+  <!-- 凡例 -->
+  <rect x="1075" y="397" width="22" height="22" rx="5" fill="#eff6ff" stroke="#2563eb" stroke-width="1.5"/>
+  <text x="1107" y="413" font-size="13" fill="#52606d">人間が決める</text>
+</svg>

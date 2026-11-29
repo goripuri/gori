@@ -1,0 +1,48 @@
+#!/usr/bin/env node
+// 成果物の ID と最後に動いた日時の組から、止まっているものを拾い、長く止まっている順に並べる。
+// 概観の「止まっているもの」を、人によって数え方が変わらないように出すためである（docs/member-status.md「概観の形」）。
+// 入力は保存せず、出力は ID と日数だけにする。人についての情報を、道具が残さないためである。
+import { readFileSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { parseArgs } from '../lib/args.mjs';
+import { CONFIG_PATH, parseMoment, stallDays, stalled } from '../lib/member-status.mjs';
+
+const USAGE = `使い方:
+  stalled [--now <日時>] [--config <設定のファイル>] < 入力
+    入力は一行に一件、<ID><タブ><最後に動いた日時>。日時は ISO 8601 の日時か、YYYY-MM-DD の日付。
+    止まっていると見る日数（既定は ${CONFIG_PATH} の値）以上動いていないものを、<ID><タブ><日数> で、日数の長い順に出す。
+    日数は、最後に動いた日の翌日から今日までの、土曜と日曜を除いた日の数。日付はこのマシンのタイムゾーンで決める。
+    --now を渡さなければ、今の日時で数える。
+終了コード: 0 成功、1 設定を読めない、2 使い方の誤り`;
+
+const die = (msg, code) => {
+  console.error(msg);
+  process.exit(code);
+};
+const { flags, positional } = parseArgs(process.argv.slice(2), { value: ['now', 'config'] }, USAGE);
+if (positional.length > 0) die(USAGE, 2);
+const now = flags.now === undefined ? new Date() : parseMoment(flags.now);
+if (now === undefined) die(`stalled: --now ${flags.now} を日時として読めない`, 2);
+
+const items = [];
+readFileSync(0, 'utf8')
+  .split('\n')
+  .forEach((line, i) => {
+    if (line.trim() === '') return;
+    const cells = line.split('\t');
+    const id = (cells[0] ?? '').trim();
+    const last = cells.length === 2 ? parseMoment(cells[1].trim()) : undefined;
+    // 行の中身は出さない。入力が誤って人の名前を含んでいても、出力に写さないためである。
+    if (id === '' || last === undefined) die(`stalled: 入力の ${i + 1} 行目を <ID><タブ><日時> として読めない`, 2);
+    items.push({ id, last });
+  });
+
+const root = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
+let threshold;
+try {
+  threshold = stallDays(flags.config ?? join(root, CONFIG_PATH));
+} catch (e) {
+  die(`stalled: ${e.message}`, 1);
+}
+for (const { id, days } of stalled(items, now, threshold)) console.log(`${id}\t${days}`);

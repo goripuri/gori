@@ -1,0 +1,101 @@
+#!/usr/bin/env node
+// Claude Code の利用者の設定ファイル（settings.json）に、gori のフックを足す、または外す。tools/repo/install が呼ぶ。
+// 利用者の環境の設定は変えないのが既定だが、導入のときのフックの差し込みだけは例外である（criteria/user-environment、H-E12）。
+// プラグインから配るフックは、デスクトップ版の Worktree で呼ばれないので、設定ファイルに置く。
+// 足すのは HOOKS の表にあるフックで、このチェックアウトの道具を呼ぶ項目である。gori のフックかは、その command が一致するかで見分ける。
+// add: 既に入っていれば何も変えない。同じ種類の、gori のものでないフックが既にあれば、足さずに 1 で止まる。
+//      同じ種類のフックが二つあると両方が呼ばれ、worktree が二つ作られるか、二重に片付けられるためである。どちらを使うかは利用者が決める。
+// remove: gori が足したフックだけを消す。ほかの項目は変えない。入っていなければ何も変えない。
+// 設定ファイルを JSON として読めなければ、どちらも書き換えずに 1 で止まる。
+// 書き込みは、同じディレクトリの別名のファイルに書いてから置き換える。字下げは元のファイルに合わせる。
+// ほかの項目の値は変えないが、ファイル全体を書き直すので、書式は整え直す。一行にまとめた項目は複数行に展開され、remove は空になった hooks の項目を消す。
+// 使い方: settings-hooks add|remove [--settings <settings.json のパス>]
+// 設定ファイルの既定は、CLAUDE_CONFIG_DIR があればその下、無ければ ~/.claude の下の settings.json である。
+// 終了コード: 0 済んだ（変えなかった場合を含む）、1 書き換えずに止まった、2 使い方の誤り
+import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, writeFileSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const USAGE = '使い方: settings-hooks add|remove [--settings <settings.json のパス>]';
+const root = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
+// 設定ファイルに置くフック。event は Claude Code のフックの種類、script はこのチェックアウトの中の道具である。
+const HOOKS = [
+  { event: 'WorktreeCreate', script: join('tools', 'hooks', 'worktree-create') },
+  { event: 'WorktreeRemove', script: join('tools', 'hooks', 'worktree-remove') },
+];
+const commandOf = (h) => `"${join(root, h.script)}"`;
+
+const stop = (msg, code = 1) => {
+  console.error(`settings-hooks: ${msg}`);
+  process.exit(code);
+};
+const [sub, ...rest] = process.argv.slice(2);
+let file = join(process.env.CLAUDE_CONFIG_DIR || join(homedir(), '.claude'), 'settings.json');
+if (rest.length === 2 && rest[0] === '--settings' && rest[1]) file = resolve(rest[1]);
+else if (rest.length) stop(USAGE, 2);
+if (sub !== 'add' && sub !== 'remove') stop(USAGE, 2);
+
+const isObject = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
+const text = existsSync(file) ? readFileSync(file, 'utf8') : null;
+let settings = {};
+if (text !== null && text.trim() !== '') {
+  try {
+    settings = JSON.parse(text);
+  } catch (e) {
+    stop(`${file} を JSON として読めないので、書き換えない: ${e.message}`);
+  }
+}
+if (!isObject(settings)) stop(`${file} の内容がオブジェクトでないので、書き換えない`);
+if (settings.hooks !== undefined && !isObject(settings.hooks)) stop(`${file} の hooks がオブジェクトでないので、書き換えない`);
+for (const h of HOOKS) {
+  const list = settings.hooks?.[h.event];
+  if (list !== undefined && !Array.isArray(list)) stop(`${file} の hooks.${h.event} が配列でないので、書き換えない`);
+}
+
+const commands = (entry) => (Array.isArray(entry?.hooks) ? entry.hooks : []).map((x) => x?.command);
+let changed = false;
+if (sub === 'add') {
+  // 先にすべての種類を確かめ、一つでも止まる理由があれば、何も書かない。
+  for (const h of HOOKS) {
+    const others = (settings.hooks?.[h.event] ?? []).flatMap(commands).filter((c) => c !== commandOf(h));
+    if (others.length) stop(`${file} に、gori のものでない ${h.event} のフックが既にある（${others.join('、')}）。同じ種類のフックが二つあると両方が呼ばれるので、足さない。どちらを使うかを決め、要らない方を設定ファイルから消してから実行し直す`);
+  }
+  for (const h of HOOKS) {
+    const list = settings.hooks?.[h.event] ?? [];
+    if (list.flatMap(commands).includes(commandOf(h))) {
+      console.log(`${h.event} のフックは、既に入っている`);
+      continue;
+    }
+    settings.hooks = { ...settings.hooks, [h.event]: [...list, { hooks: [{ type: 'command', command: commandOf(h) }] }] };
+    changed = true;
+    console.log(`${h.event} のフックを足した: ${commandOf(h)}`);
+  }
+} else {
+  for (const h of HOOKS) {
+    const list = settings.hooks?.[h.event];
+    if (!list?.flatMap(commands).includes(commandOf(h))) {
+      console.log(`${h.event} のフックは、入っていない`);
+      continue;
+    }
+    // gori のフックだけを項目から抜き、空になった項目と、空になった種類を消す。
+    const kept = list
+      .map((entry) => (Array.isArray(entry?.hooks) ? { ...entry, hooks: entry.hooks.filter((x) => x?.command !== commandOf(h)) } : entry))
+      .filter((entry) => !Array.isArray(entry?.hooks) || entry.hooks.length > 0);
+    if (kept.length) settings.hooks[h.event] = kept;
+    else delete settings.hooks[h.event];
+    if (Object.keys(settings.hooks).length === 0) delete settings.hooks;
+    changed = true;
+    console.log(`${h.event} のフックを外した`);
+  }
+}
+
+if (changed) {
+  const indent = /^([ \t]+)"/m.exec(text ?? '')?.[1] ?? '  ';
+  const target = existsSync(file) ? realpathSync(file) : file;
+  mkdirSync(dirname(target), { recursive: true });
+  const tmp = `${target}.gori-tmp-${process.pid}`;
+  writeFileSync(tmp, `${JSON.stringify(settings, null, indent)}${text === null || text.endsWith('\n') ? '\n' : ''}`);
+  renameSync(tmp, target);
+}
+console.log(`設定ファイル: ${file}${changed ? '' : '（変えていない）'}`);

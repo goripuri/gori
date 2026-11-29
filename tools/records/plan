@@ -1,0 +1,145 @@
+#!/usr/bin/env node
+// リポジトリごとの計画を読み書きする道具。設計は docs/design.md の「計画」にある。
+// 計画は gori のチェックアウトの git の共通ディレクトリの下の gori/repos/<名前>/plans/ に、一計画一ファイルで置く。
+// プール（tools/records/pool）が作業の中で見つけた一件ずつの候補を持つのに対し、計画は人間がまとめて承認した、順序と依存のある作業の並びを持つ。
+import { existsSync, mkdirSync, readFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { parseArgs } from '../lib/args.mjs';
+import { nowIso, parseAudit } from '../lib/audit.mjs';
+import { refuseIfAuto } from '../lib/auto.mjs';
+import { secretFields } from '../lib/secrets.mjs';
+import { PoolError, alignRows, commitOnMain, goriCheckout, repoNames, reposDir, resolvePool } from '../lib/pool.mjs';
+import { PLAN_ID, PLAN_STATUSES, loadPlans, nextWork, parseWorks, planPath, plansDir, readPlan, setWorkState, writePlan } from '../lib/plan.mjs';
+
+const USAGE = `使い方:
+  plan add --task <計画を立てた作業ID> --title <題>   （本文は標準入力。「## 目的」と「## W<番号> <題>」の作業を持つ）
+  plan list [--status open|closed]... [--all]
+  plan show <計画ID> [W<番号>]
+  plan next <計画ID>
+  plan done <計画ID> W<番号> --commit <SHA>
+  どのサブコマンドも --name <名前> でリポジトリの名前を上書きできる`;
+
+const die = (msg, code = 2) => {
+  console.error(msg);
+  process.exit(code);
+};
+const usage = (msg) => die(msg ? `${msg}\n${USAGE}` : USAGE);
+
+const SPECS = {
+  add: { value: ['task', 'title'], positional: [0, 0] },
+  list: { repeat: ['status'], bool: ['all'], positional: [0, 0] },
+  show: { positional: [1, 2] },
+  next: { positional: [1, 1] },
+  done: { value: ['commit'], positional: [2, 2] },
+};
+
+const here = dirname(fileURLToPath(import.meta.url));
+const cwd = process.cwd();
+
+function printRows(rows) {
+  const lines = process.stdout.isTTY ? alignRows(rows) : rows.map((r) => r.join('\t'));
+  for (const l of lines) console.log(l);
+}
+const progress = (p) => `${p.works.filter((w) => w.status === 'done').length}/${p.works.length}`;
+const row = (p, prefix = []) => [...prefix, p.id, p.fields.status, progress(p), p.fields.title];
+
+// 計画は、人間が承認した計画だけを置く。approved_by の作業の記録に承認の行（log add --type approval）があることを確かめる。
+// 作業ごとに承認を取り直さないのは、この承認が計画の全体に掛かるためである（docs/design.md の「計画」）。
+function add({ flags }, gori) {
+  refuseIfAuto('plan add');
+  const task = flags.task;
+  if (!task || !PLAN_ID.test(task)) usage('add: --task に、計画を立てた作業の ID（<YYYYMMDD>-<hhmmss>-<slug>）を渡す');
+  if (!flags.title || !flags.title.trim()) usage('add: --title を渡す');
+  const body = readFileSync(0, 'utf8');
+  if (!body.split('\n').some((l) => l.trimEnd() === '## 目的')) die('add: 本文に「## 目的」が無い');
+  const secrets = secretFields({ '--title': flags.title, '本文': body });
+  if (secrets.length) die(`secret-like: ${secrets.join('、')} に秘密情報らしい文字列がある。伏せるか言い換えて書き直す`);
+  const pool = resolvePool(gori, cwd, flags.name, { write: true });
+  const audit = join(pool.dir, 'audit', `${task}.tsv`);
+  if (!existsSync(audit)) die(`add: 作業 ${task} の記録が無い（${audit}）。計画を立てた作業の ID を渡す`);
+  if (!parseAudit(readFileSync(audit, 'utf8')).some((r) => r.row.type === 'approval')) {
+    die(`add: 作業 ${task} の記録に承認の行が無い。計画を人間に示して承認を得て、log add --type approval で記録してから置く`);
+  }
+  const file = planPath(pool.dir, task);
+  const works = parseWorks(body, file);
+  for (const w of works.filter((x) => x.status === 'done')) commitOnMain(pool.main, w.commit);
+  const time = nowIso();
+  const status = works.every((w) => w.status === 'done') ? 'closed' : 'open';
+  mkdirSync(plansDir(pool.dir), { recursive: true });
+  writePlan(file, { id: task, title: flags.title, status, approved_by: task, created: time, updated: time }, body, { create: true });
+  console.log(task);
+}
+
+function list({ flags }, gori) {
+  for (const s of flags.status) if (!PLAN_STATUSES.includes(s)) usage(`list: --status は ${PLAN_STATUSES.join('、')} のどれか`);
+  const statuses = flags.status.length ? flags.status : ['open'];
+  const pick = (p) => statuses.includes(p.fields.status);
+  if (flags.all) {
+    if (flags.name !== undefined) usage('list: --all と --name は一緒に使わない');
+    const root = reposDir(gori);
+    printRows(repoNames(gori).flatMap((name) => loadPlans(join(root, name)).filter(pick).map((p) => row(p, [name]))));
+    return;
+  }
+  const pool = resolvePool(gori, cwd, flags.name);
+  printRows(loadPlans(pool.dir).filter(pick).map((p) => row(p)));
+}
+
+// W を渡せば、その作業の見出しから次の作業の前までを出す。
+function show({ flags, positional: [id, wid] }, gori) {
+  const pool = resolvePool(gori, cwd, flags.name);
+  const plan = readPlan(pool.dir, id);
+  if (wid === undefined) {
+    process.stdout.write(plan.text);
+    return;
+  }
+  const lines = plan.body.replace(/\r\n/g, '\n').split('\n');
+  const at = lines.findIndex((l) => new RegExp(`^## ${wid}\\s`).test(l));
+  if (at < 0) die(`show: ${id} に ${wid} が無い`);
+  const end = lines.findIndex((l, i) => i > at && /^## /.test(l));
+  console.log(lines.slice(at, end < 0 ? lines.length : end).join('\n').trimEnd());
+}
+
+// 依存がすべて done の最初の todo の作業を「W<番号><TAB>題」で出す。無ければ理由を出して終了コード 1。
+function next({ flags, positional: [id] }, gori) {
+  const pool = resolvePool(gori, cwd, flags.name);
+  const plan = readPlan(pool.dir, id);
+  const w = nextWork(plan);
+  if (w) {
+    console.log(`${w.id}\t${w.title}`);
+    return;
+  }
+  const todo = plan.works.filter((x) => x.status === 'todo');
+  if (todo.length === 0) die(`next: ${id} の作業はすべて done（${plan.fields.status}）`, 1);
+  die(`next: ${id} の todo の作業（${todo.map((x) => `${x.id} は ${x.deps.join('、')} 待ち`).join('、')}）は、どれも依存が済んでいない`, 1);
+}
+
+// main に入った commit で作業を done にする。最後の作業が done になれば、計画を closed にする。
+function done({ flags, positional: [id, wid] }, gori) {
+  refuseIfAuto('plan done');
+  if (!flags.commit) usage('done: --commit に SHA を渡す');
+  const pool = resolvePool(gori, cwd, flags.name, { write: true });
+  const plan = readPlan(pool.dir, id);
+  const w = plan.works.find((x) => x.id === wid);
+  if (!w) die(`done: ${id} に ${wid} が無い`);
+  if (w.status !== 'todo') die(`done: ${id} の ${wid} は既に done（${w.commit}）`);
+  const sha = commitOnMain(pool.main, flags.commit);
+  const body = setWorkState(plan, wid, `done ${sha.slice(0, 12)}`);
+  const allDone = plan.works.every((x) => x.id === wid || x.status === 'done');
+  writePlan(plan.file, { ...plan.fields, status: allDone ? 'closed' : 'open', updated: nowIso() }, body);
+  console.log(`${id}: ${wid} を done にした${allDone ? '。すべての作業が done になったので、計画を closed にした' : ''}`);
+}
+
+const cmds = { add, list, show, next, done };
+const [sub, ...rest] = process.argv.slice(2);
+if (!cmds[sub]) usage(sub === undefined ? '' : `知らないサブコマンド ${sub}`);
+const spec = SPECS[sub];
+const args = parseArgs(rest, { value: [...(spec.value ?? []), 'name'], repeat: spec.repeat ?? [], bool: spec.bool ?? [] }, USAGE);
+const [min, max] = spec.positional;
+if (args.positional.length < min || args.positional.length > max) usage(`${sub}: 位置引数の数が違う`);
+try {
+  cmds[sub](args, goriCheckout(join(here, '..', '..')));
+} catch (e) {
+  if (e instanceof PoolError) die(e.message, e.code);
+  throw e;
+}

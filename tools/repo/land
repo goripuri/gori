@@ -1,0 +1,99 @@
+#!/usr/bin/env node
+// レビューに合格して done になった作業を、本体のチェックアウトの main に fast-forward で取り込み、その作業の worktree とブランチを片付ける。
+// 道具に包むのは二つの理由による（H-E12）。
+// - EnterWorktree で入ったセッションは、本体のチェックアウトへ向けた git のコマンドを拒否される。道具の中の git は通る。
+// - log start が worktree を引き取った作業は、ブランチ名が作業 ID と違う。作業のブランチは判断の記録から引く（tools/lib/audit.mjs の startBranch）。
+// 取り込む前に、記録に done があること、作業のブランチの先端がレビューに合格していること、main がその先端の祖先であることを確かめる。
+// 一つでも満たさなければ、main を変えずに 1 で終わる。main を取り込み直すことはしない。取り込み直すと commit が変わり、レビューのやり直しが要るためである（tools/repo/sync-main）。
+// done を書くことと、計画の作業やプールの一件を done にすることは、この道具の外で担当が行う。
+// 片付けは tools/repo/prune-worktrees --apply --path に任せ、基準を満たさなければ残して理由を出す。取り込みが済んでいれば、残しても 0 で終わる。
+// 実行し直すと、今の状態から続ける。取り込み済みなら片付けだけを行い、ブランチも無ければ何も変えない。
+// 使い方: land --task <作業ID> [--repo <dir>]
+// 出力: MERGED=<SHA>（取り込んだ）か ALREADY_MERGED=<SHA>（既に main にある）、取り込んだ変更がテストと道具に触れていれば「テストの CPU 秒:」の一行、続けて prune-worktrees の行、片付けが済んでいれば ALREADY_REMOVED
+// 終了コード: 0 取り込みが済んでいる（片付けを残した場合を含む）、1 取り込まなかった、2 使い方の誤りか記録を読めない
+import { spawnSync } from 'node:child_process';
+import { existsSync, readFileSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { parseArgs } from '../lib/args.mjs';
+import { RecordsError, TASK_ID, TASK_ID_FORM, auditPath, goriDir, parseAudit, doneState, startBranch } from '../lib/audit.mjs';
+import { mainBranch, runGit } from '../lib/pool.mjs';
+import { costLine } from '../lib/test-cost.mjs';
+
+const USAGE = '使い方: land --task <作業ID> [--repo <dir>]';
+const stop = (msg, code = 1) => {
+  console.error(`land: ${msg}`);
+  process.exit(code);
+};
+const { flags, positional } = parseArgs(process.argv.slice(2), { value: ['task', 'repo'] }, USAGE);
+if (positional.length) stop(`引数 ${positional.join(' ')} を読めない\n${USAGE}`, 2);
+const task = flags.task;
+if (!task || !TASK_ID.test(task)) stop(`--task には ${TASK_ID_FORM} の作業 ID を渡す\n${USAGE}`, 2);
+
+const here = resolve(flags.repo ?? process.cwd());
+const worktrees = (runGit(here, ['worktree', 'list', '--porcelain']) ?? '').split('\n\n').filter(Boolean).map((e) => {
+  const lines = e.split('\n');
+  return { dir: lines.find((l) => l.startsWith('worktree '))?.slice('worktree '.length), branch: lines.find((l) => l.startsWith('branch refs/heads/'))?.slice('branch refs/heads/'.length) ?? null };
+});
+// 本体のチェックアウトは git worktree list の最初の作業ツリーである。
+const root = worktrees[0]?.dir;
+if (!root) stop(`${here} は git のリポジトリの中でない`, 2);
+
+let file;
+try {
+  file = auditPath(root, task);
+} catch (e) {
+  if (e instanceof RecordsError) stop(e.message, 2);
+  throw e;
+}
+if (!existsSync(file)) stop(`${file}: 判断の記録が無い`, 2);
+const rows = parseAudit(readFileSync(file, 'utf8')).slice(1);
+const branch = startBranch(rows[0]?.row, task);
+const main = mainBranch(root);
+if (!main) stop(`${root} に main も master も無い`);
+if (branch === main) stop(`作業 ${task} のブランチが ${main} である。取り込むものが無い`);
+
+const tip = runGit(root, ['rev-parse', '--verify', '-q', `refs/heads/${branch}^{commit}`]);
+const isAncestor = (a, b) => spawnSync('git', ['-C', root, 'merge-base', '--is-ancestor', a, b]).status === 0;
+const done = rows.some((r) => r.row.type === 'done');
+if (!tip) {
+  // ブランチが無い。done の後なら、取り込みも片付けも済んでいる。
+  if (!done) stop(`作業 ${task} のブランチ ${branch} が無く、記録に done も無い`);
+  console.log('ALREADY_REMOVED');
+  process.exit(0);
+}
+
+if (isAncestor(tip, `refs/heads/${main}`)) {
+  console.log(`ALREADY_MERGED=${tip}`);
+} else {
+  if (!done) stop(`作業 ${task} の記録に done が無い。verdict check が 0 になってから done を書き、実行し直す`);
+  const work = worktrees.find((w) => w.branch === branch && existsSync(w.dir))?.dir ?? root;
+  const v = doneState(work, task, tip, file);
+  if (v.code !== 0) stop(`作業 ${task} のブランチ ${branch} の先端 ${tip.slice(0, 12)} は、レビューに合格していない（${v.state}: ${v.reason}）。tools/records/review でレビューを受ける`);
+  if (!isAncestor(`refs/heads/${main}`, tip)) stop(`${main} が先に進んでいて、fast-forward で入らない。tools/repo/sync-main --task ${task} で取り込み、検証とレビューをやり直す（done の後なら procedures/integrate-main）`);
+  // main を checkout している worktree があればそこで merge --ff-only し、無ければ ref だけを進める（tools/repo/sync-main と同じ）。
+  const holder = worktrees.find((w) => w.branch === main)?.dir;
+  const before = runGit(root, ['rev-parse', `refs/heads/${main}`]);
+  const r = holder
+    ? spawnSync('git', ['-C', holder, 'merge', '-q', '--ff-only', `refs/heads/${branch}`], { encoding: 'utf8' })
+    : spawnSync('git', ['-C', root, 'update-ref', `refs/heads/${main}`, tip, before], { encoding: 'utf8' });
+  if (r.status !== 0 || runGit(root, ['rev-parse', `refs/heads/${main}`]) !== tip) stop(`${main} を ${tip.slice(0, 12)} に進められなかった（${holder ?? 'ref の更新'}）: ${(r.stderr ?? '').trim()}`);
+  console.log(`MERGED=${tip}`);
+  // 取り込んだ変更が、全体のテストの CPU 秒をどれだけ変えたかを一行で出す。担当が人間への報告に載せる（docs/design.md の「テストの費用の上限」）。
+  const changed = (runGit(root, ['diff', '--name-only', '--no-renames', '-z', before, tip]) ?? '').split('\0').filter(Boolean);
+  const cost = costLine({ repo: root, recordsDir: goriDir(root), base: before, sha: tip, changed });
+  if (cost) console.log(cost);
+}
+
+// 片付け。作業のブランチの worktree があれば、片付けの基準で判定して片付ける。無ければ、取り込み済みのブランチだけを消す。
+const target = worktrees.find((w) => w.branch === branch && w.dir !== root)?.dir;
+if (target) {
+  const prune = join(dirname(fileURLToPath(import.meta.url)), 'prune-worktrees');
+  const p = spawnSync(prune, ['--apply', '--path', target], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'inherit'] });
+  process.stdout.write(p.stdout ?? '');
+  if (p.status !== 0 || !/^REMOVED /m.test(p.stdout ?? '')) console.error(`land: worktree ${target} とブランチ ${branch} は残した。理由は上の行にある。取り込みは済んでいる`);
+} else {
+  const d = spawnSync('git', ['-C', root, 'branch', '-D', branch], { encoding: 'utf8' });
+  if (d.status === 0) console.log(`REMOVED - ${branch}`);
+  else console.error(`land: ブランチ ${branch} を消せなかった: ${d.stderr.trim()}。取り込みは済んでいる`);
+}

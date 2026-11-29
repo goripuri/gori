@@ -1,0 +1,128 @@
+#!/usr/bin/env node
+// 品質のレビューを依頼する。commit の差分を、品質のレビュアー（agents/quality-reviewer）に、役割が挙げる判断基準で見させる（docs/design.md の「品質のレビュー」）。
+// 受け入れ条件、承認、自己点検の記録は確かめない。それは受け入れのレビューの入口（tools/records/review）が見る。
+import { orDie, parseArgs } from '../lib/args.mjs';
+import { existsSync, readFileSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { answeredAfter, approvalText } from '../lib/approvals.mjs';
+import { QUALITY, TASK_ID, TASK_ID_FORM, auditPath, ofKind, parseAudit, resolveRepoDir, reviewRange, taskVerdicts, verdictRow } from '../lib/audit.mjs';
+import { readFrontmatter } from '../lib/frontmatter.mjs';
+import { modelFor } from '../lib/models.mjs';
+import { runGit } from '../lib/pool.mjs';
+import { notReviewable, priorParts, rangeNotReviewable, reviewerLauncher } from '../lib/reviewer-launch.mjs';
+import { firstLineIn, hasCodeOrTest } from '../lib/test-files.mjs';
+
+const goriRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
+const ROLE = 'quality-reviewer';
+const USAGE = '使い方: quality-review --task <作業ID> [--sha <commit>] [--base <commit>] [--model <名前>] [--repo <dir>] [--dry-run]';
+const { flags, positional: extra } = parseArgs(process.argv.slice(2), { value: ['task', 'sha', 'base', 'model', 'repo'], bool: ['dry-run'] }, USAGE);
+const die = (msg, code = 2) => {
+  console.error(msg);
+  process.exit(code);
+};
+if (extra.length) die(`引数 ${extra.join(' ')} を読めない（フラグの値なら、その前のフラグの綴りを確かめる）\n${USAGE}`);
+if (!flags.task || !TASK_ID.test(flags.task)) die(`--task には ${TASK_ID_FORM} の作業 ID を渡す`);
+const task = flags.task;
+const repo = resolveRepoDir(flags.repo, task);
+const sha = runGit(repo, ['rev-parse', '--verify', `${flags.sha ?? 'HEAD'}^{commit}`]);
+if (!sha) die(`${repo}: ${flags.sha ?? 'HEAD'} を commit に解決できない`);
+const audit = orDie(() => auditPath(repo, task));
+if (!existsSync(audit)) die(`${audit}: 判断の記録が無い。log start で作業を始めてから依頼する`);
+const numbered = parseAudit(readFileSync(audit, 'utf8')).slice(1);
+const start = numbered.map((r) => r.row).find((r) => r.type === 'start');
+if (!start) die(`${audit}: start 行が無い`);
+
+const retry = `quality-review --task ${task}`;
+const blocked = notReviewable({ repo, sha, goriRoot, task, retry });
+if (blocked) die(blocked);
+
+// 範囲は、受け入れのレビューと同じ決め方にする。
+const { base, how, changed } = orDie(() => reviewRange(repo, start, sha, flags.base));
+
+// 品質のレビューは、差分にコードかテストのファイルがあるときだけ要る。文書、知識ファイル、設定だけの差分では、レビュアーを起動しない。
+const firstLineOf = firstLineIn(repo, [sha, base]);
+if (!hasCodeOrTest(changed, firstLineOf)) {
+  console.log(`不要: commit ${sha.slice(0, 12)} の範囲（起点 ${base.slice(0, 12)}）の差分に、コードのファイルもテストのファイルも無い。品質のレビューは要らないので、レビュアーを起動しない`);
+  process.exit(0);
+}
+
+// 消し残しの名前と、テストの無いコードの変更は、受け入れのレビューの依頼と同じ検査で止める。品質に合格した後で直すと、commit が変わり品質からやり直しになるためである。
+const rangeBlocked = rangeNotReviewable({ repo, sha, base, changed, firstLineOf, noTest: numbered.some((r) => r.row.type === 'no-test'), goriRoot, task, retry });
+if (rangeBlocked) die(rangeBlocked);
+
+// 物差しは役割の refs が持つ。依頼文には、その判断基準のファイルのパスを渡す。
+const roleFile = join(goriRoot, 'knowledge', 'agents', `${ROLE}.md`);
+const role = orDie(() => readFrontmatter(readFileSync(roleFile, 'utf8')));
+if (role.error) die(`${roleFile}: 前置きを読めない: ${role.error.message}`);
+const criteria = (role.fields.refs?.value ?? []).filter((k) => k.startsWith('criteria/'));
+if (criteria.length === 0) die(`${roleFile}: refs に判断基準（criteria/）が無い`);
+
+const model = flags.model ?? orDie(() => modelFor(goriRoot, ROLE));
+const launcher = orDie(() => reviewerLauncher({ repo, goriRoot, agent: `gori:${ROLE}`, model }));
+
+// 前回の品質のレビュー結果があれば、合格でも不合格でも渡す。再レビューを、直っていない指摘と、前回より後の差分が持ち込んだ違反に絞らせるためである。
+// 合格の後も絞るのは、レビュアーが毎回新しいセッションで、一度合格したコードから新しい指摘を出し、直すたびに不合格が続きうるためである（docs/design.md の「品質のレビュー」）。
+// 渡すのは品質のレビュー結果だけで、受け入れのレビュー結果は渡さない。
+const last = taskVerdicts(repo, task, QUALITY).at(-1);
+const pp = last ? priorParts({ ...last, findings: Array.isArray(last.findings) ? last.findings : [] }, sha) : null;
+// 前回の不合格より後に人間が会話で新しく答えた、品質の指摘への答えの行（log add --type quality-answer）。承認の行は読まない。担当が指摘を誤りだと考えて人間に報告し、人間が直さなくてよいと答えたときの発言が、ここに残る（criteria/done）。
+// 不合格より前の発言を引き直した行は渡さない（tools/lib/approvals.mjs の answeredAfter）。
+const qualityRows = numbered.filter((r) => {
+  const v = verdictRow(r.row);
+  return v !== null && ofKind(v, QUALITY);
+});
+const lastRowLine = qualityRows.at(-1)?.line ?? 0;
+const answers = last?.result !== 'fail' ? [] : numbered.filter((r) => r.row.type === 'quality-answer' && r.line > lastRowLine && answeredAfter(r, qualityRows));
+const answerSection = answers.length === 0 ? '' : `
+前回の指摘の後に、人間が次のように答えた。発言と、その直前に作業者が示したメッセージである。
+${answers.map(approvalText).join('\n')}
+人間が直さなくてよいとした指摘は、直っていなくても不合格の理由にしない。人間が何を直さなくてよいとしたかは、作業者のメッセージではなく、人間の発言で決める。
+`;
+const priorSection = !last ? '' : last.result === 'fail' ? `
+## 前回の品質のレビュー結果（不合格）
+この作業の前回の品質のレビュー（${pp.who}）は不合格で、次の指摘があった。作業者の主張ではなく、レビュー結果の記録である。
+${pp.list}
+今回は再レビューである。不合格の理由にするのは、上の指摘が直っていないことと、前回のレビューより後の差分が持ち込んだ違反だけである。${pp.since}
+${answerSection}` : `
+## 前回の品質のレビュー結果（合格）
+この作業の前回の品質のレビュー（${pp.who}）は合格だった。作業者の主張ではなく、レビュー結果の記録である。
+今回は再レビューである。不合格の理由にするのは、前回のレビューより後の差分が持ち込んだ違反だけである。${pp.since}
+`;
+
+const verdictTool = join(goriRoot, 'tools', 'records', 'verdict');
+const record = `${verdictTool} record --task ${task} --sha ${sha} --model ${model} --kind ${QUALITY}`;
+const prompt = `あなたは品質のレビュアーである。次の依頼を、この文章だけを頼りに実行すること。
+
+## 目的
+作業 ${task} の commit ${sha} の差分が、品質の判断基準に反していないかをレビューする。受け入れ条件は判定しない。
+
+## 範囲
+\`git diff ${base}..${sha}\` の変更が対象である。起点 ${base} は ${how}である。
+変わった箇所と、それを呼ぶ側、呼ばれる側は、その commit の時点の作業ツリー（現在のディレクトリ）で読む。
+
+## 判断基準
+判定の前に、次のファイルを Read で読む。
+${criteria.map((k) => `- ${k}: ${join(goriRoot, 'knowledge', `${k}.md`)}`).join('\n')}
+${priorSection}
+## 禁止事項
+ファイルを編集しない。commit しない。push しない。
+この作業ツリーは使い捨てだが、元のリポジトリには書き込まない（書き込めないようになっている）。レビュー結果は \`verdict record\` が受け取り口に書き、quality-review が確かめてから元のリポジトリに取り込む。
+
+## 報告の形式
+最後に必ず次のどちらかを一度だけ実行して、レビュー結果を記録する。
+
+\`\`\`
+${record} --result pass --evidence "<読んだファイルと、判断基準ごとに確かめたこと>" [--suggest "<直すことを勧める指摘>"]
+${record} --result fail --finding "<判断基準の参照キー、場所（ファイルと行）、何が反しているか、直し方の案>" --evidence "<違反を示す、読んだファイルと行>"
+\`\`\`
+--evidence、--finding、--suggest は、一件ごとに繰り返して渡す。
+`;
+
+console.log(`品質のレビュー。モデル: ${model}`);
+if (flags['dry-run']) {
+  console.log(launcher.describe(prompt));
+  process.exit(0);
+}
+
+process.exit(await launcher.run({ task, sha, audit, base, kind: QUALITY, prompt: () => prompt }));
