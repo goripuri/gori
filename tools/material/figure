@@ -1,0 +1,125 @@
+#!/usr/bin/env node
+// 説明資料の図の、元の記述から画像を作る。設計は docs/material.md の「図」にある。
+// 元の記述は SVG（既定）か Mermaid で、画像は元の記述と同じフォルダに、同じ名前の .png で置く。
+// 名前を元の記述から決めるのは、作り直したときに古い画像が別の名前で残らないようにするためである。
+// check は、元の記述を直したのに画像を作り直していない図を挙げる。目で見比べても古い画像は見つけにくいためである。
+// 画像を作るとき、元の記述の中身のハッシュを PNG の tEXt チャンクに書き込み、check はそれを元の記述と比べる。
+// 更新時刻で比べないのは、clone や checkout で画像が元の記述より先に書かれ、変えていない図が古いと出たためである。
+import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { existsSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { basename, dirname, extname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { crc32 } from 'node:zlib';
+
+const USAGE = `使い方:
+  figure <元の記述（.svg か .mmd）>   同じフォルダに同じ名前の .png を作り、最終行に IMAGE=<絶対パス> を出す
+  figure check <フォルダ>            画像の無い元の記述と、元の記述の中身と合わない画像を挙げる（下のフォルダも見る）
+終了コード: 0 成功、1 変換の失敗か check で挙がったものがある、2 使い方の誤り、3 変換の命令が入っていない`;
+
+const WIDTH = '2560';
+const here = dirname(fileURLToPath(import.meta.url));
+// 拡張子ごとの変換の命令。mmdc は、出力の形式を出力のファイルの拡張子で決める。
+const RENDERERS = {
+  '.svg': { cmd: 'rsvg-convert', args: (src, out) => ['-w', WIDTH, src, '-o', out] },
+  '.mmd': { cmd: 'mmdc', args: (src, out) => ['-q', '-i', src, '-o', out, '-c', join(here, 'mermaid.json'), '--size', WIDTH, '-b', 'white'] },
+};
+
+const die = (msg, code) => {
+  console.error(msg);
+  process.exit(code);
+};
+const imageOf = (src) => join(dirname(src), `${basename(src, extname(src))}.png`);
+
+const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+const HASH_KEY = 'gori-source-sha256';
+const sourceHash = (src) => createHash('sha256').update(readFileSync(src)).digest('hex');
+
+// PNG のチャンクを先頭から順に返す。PNG でないか、途中で切れていれば undefined。
+function pngChunks(buf) {
+  if (buf.length < 8 || !buf.subarray(0, 8).equals(PNG_SIGNATURE)) return undefined;
+  const found = [];
+  for (let p = 8; p < buf.length; ) {
+    if (p + 12 > buf.length) return undefined;
+    const end = p + 12 + buf.readUInt32BE(p);
+    if (end > buf.length) return undefined;
+    found.push({ type: buf.toString('latin1', p + 4, p + 8), end, data: buf.subarray(p + 8, end - 4) });
+    p = end;
+  }
+  return found;
+}
+
+// 元の記述のハッシュの tEXt チャンクを、IHDR の直後に足した PNG を返す。PNG でなければ undefined。
+function withSourceHash(buf, hash) {
+  const first = pngChunks(buf)?.[0];
+  if (first?.type !== 'IHDR') return undefined;
+  const body = Buffer.from(`tEXt${HASH_KEY}\0${hash}`, 'latin1');
+  const length = Buffer.alloc(4);
+  length.writeUInt32BE(body.length - 4);
+  const crc = Buffer.alloc(4);
+  crc.writeUInt32BE(crc32(body));
+  return Buffer.concat([buf.subarray(0, first.end), length, body, crc, buf.subarray(first.end)]);
+}
+
+// 画像に書き込まれた元の記述のハッシュを返す。無ければ undefined。
+function sourceHashIn(image) {
+  const prefix = `${HASH_KEY}\0`;
+  for (const c of pngChunks(readFileSync(image)) ?? []) {
+    const text = c.type === 'tEXt' ? c.data.toString('latin1') : '';
+    if (text.startsWith(prefix)) return text.slice(prefix.length);
+  }
+  return undefined;
+}
+
+function render(arg) {
+  const src = resolve(arg);
+  const renderer = RENDERERS[extname(src)];
+  if (!renderer) die(`figure: ${arg} は .svg でも .mmd でもない\n${USAGE}`, 2);
+  if (!existsSync(src) || !statSync(src).isFile()) die(`figure: 元の記述 ${arg} が無い`, 2);
+  const out = imageOf(src);
+  // 途中まで書いた画像を残さないよう、隣の一時ファイルに作ってから置き換える。
+  const tmp = join(dirname(out), `.${basename(out, '.png')}.tmp-${process.pid}.png`);
+  // ハッシュは変換の前に読む。変換の間に元の記述が変わったら、check が合わないと挙げる。
+  const hash = sourceHash(src);
+  const r = spawnSync(renderer.cmd, renderer.args(src, tmp), { encoding: 'utf8' });
+  if (r.error?.code === 'ENOENT') {
+    die(`figure: 変換の命令 ${renderer.cmd} が入っていない。${extname(src)} の図を作るには ${renderer.cmd} が要る`, 3);
+  }
+  const made = !r.error && r.status === 0 && existsSync(tmp) ? withSourceHash(readFileSync(tmp), hash) : undefined;
+  if (!made) {
+    // 失敗したら、古い画像も消す。残すと、直した元の記述の画像として使われる。
+    rmSync(tmp, { force: true });
+    rmSync(out, { force: true });
+    die(`figure: ${renderer.cmd} が ${arg} の変換に失敗した（終了コード ${r.status ?? 'なし'}。0 なら PNG を作らなかった）\n${r.error?.message ?? ''}${r.stdout ?? ''}${r.stderr ?? ''}`.trimEnd(), 1);
+  }
+  writeFileSync(tmp, made);
+  renameSync(tmp, out);
+  console.log(`IMAGE=${out}`);
+}
+
+function sourcesUnder(dir) {
+  const found = [];
+  for (const e of readdirSync(dir, { withFileTypes: true })) {
+    const p = join(dir, e.name);
+    if (e.isDirectory()) found.push(...sourcesUnder(p));
+    else if (e.isFile() && RENDERERS[extname(e.name)]) found.push(p);
+  }
+  return found.sort();
+}
+
+function check(arg) {
+  const dir = resolve(arg);
+  if (!existsSync(dir) || !statSync(dir).isDirectory()) die(`figure check: フォルダ ${arg} が無い`, 2);
+  const problems = [];
+  for (const src of sourcesUnder(dir)) {
+    const out = imageOf(src);
+    if (!existsSync(out)) problems.push(`画像が無い: ${src}`);
+    else if (sourceHashIn(out) !== sourceHash(src)) problems.push(`画像が元の記述と合わない: ${src}`);
+  }
+  if (problems.length > 0) die(`${problems.join('\n')}\nfigure <元の記述> で作り直す`, 1);
+}
+
+const args = process.argv.slice(2);
+if (args[0] === 'check' && args.length === 2) check(args[1]);
+else if (args.length === 1 && args[0] !== 'check' && !args[0].startsWith('--')) render(args[0]);
+else die(USAGE, 2);

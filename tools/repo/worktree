@@ -1,0 +1,136 @@
+#!/usr/bin/env bash
+# 作業 ID ごとの git worktree を、本体のチェックアウトの .worktree/<リポジトリ名>/<作業ID> に作り、ブランチ <作業ID> を割り当てる。
+# 本体の下に置くのは、worktree を片付けた後も、会話の cwd の祖先からリポジトリを引き、その記録（本体のチェックアウトの名前で引く gori のチェックアウトの .git/gori/repos/<名前>/）を引けるようにするためである。
+# 起点: origin があれば fetch して origin/<既定ブランチ>。ただし同名のローカルのブランチがそれを含めば（先行・同一）ローカルのブランチにする。
+# 分岐していれば、ローカルのブランチを起点にし、UPSTREAM_DIVERGED=<ローカルの SHA>...<origin の SHA> の一行で知らせる（docs/design.md の「公開と上流」）。
+# git の設定 gori.ignoreUpstream が真なら、origin を fetch せず、ローカルの main（無ければ master）を起点にする（偽か未設定なら上のとおり）。origin が無いか既定ブランチが分からなければ、ローカルの main（無ければ master）。
+# 同じ作業 ID で再実行すると、既にある worktree をそのまま返す。ブランチだけあれば、そのブランチで worktree を作る。
+# log start が引き取った worktree がある作業では、新しく作らず、引き取った worktree を返す。
+# --name <名前> は、作業 ID でない名前で作る入口である。WorktreeCreate のフック（tools/hooks/worktree-create）が、Claude Code の付けた名前を渡す。
+# 置き場所は .worktree/<リポジトリ名>/<名前>、ブランチは <名前> で、起点の決め方は作業 ID のときと同じである。
+# 名前が作業 ID の形なら、作業 ID を渡したときと同じに扱う。名前に使えるのは英数字と . _ - だけで、置き場所の外を指す名前は受けない。
+# 使い方: worktree <作業ID> | worktree --name <名前>
+# 出力: BASE=<起点>（新しくブランチを作ったときだけ）、分岐していれば UPSTREAM_DIVERGED=<ローカル>...<origin>、BRANCH=<ブランチ>、最終行に WORKTREE_DIR=<絶対パス>
+# 終了コード: 0 成功、1 git の失敗、2 使い方の誤り（git の設定 gori.ignoreUpstream の値の誤りを含む）
+set -u
+err() { echo "worktree: $*" >&2; }
+
+# 作業 ID の形は tools/lib/audit.mjs の TASK_ID だけで決める（新しい形 <YYYYMMDD>-<hhmmss>-<slug> と古い形 <YYYY-MM-DD>-<slug>）。
+audit="$(cd "$(dirname "${BASH_SOURCE[0]}")/../lib" && pwd)/audit.mjs"
+is_task_id() { node --input-type=module -e 'const { TASK_ID } = await import(process.argv[1]); process.exit(TASK_ID.test(process.argv[2]) ? 0 : 1);' "$audit" "$1"; }
+# named が 1 なら、作業の記録を引かず、名前をそのままブランチにする。
+named=0
+if [ "${1:-}" = --name ]; then
+  id="${2:-}"
+  if [ $# -ne 2 ] || ! printf '%s\n' "$id" | grep -qxE '[A-Za-z0-9][A-Za-z0-9._-]*' || ! git check-ref-format --branch "$id" >/dev/null 2>&1; then
+    err "名前「$id」では作れない。名前は英数字で始め、英数字と . _ - だけを使い、git のブランチ名として通るものにする"
+    exit 2
+  fi
+  is_task_id "$id" || named=1
+else
+  id="${1:-}"
+fi
+if [ "$named" = 0 ] && ! is_task_id "$id"; then
+  err "使い方: worktree <作業ID>（<YYYYMMDD>-<hhmmss>-<slug>。古い形 <YYYY-MM-DD>-<slug> も受け付ける。slug は小文字英数字とハイフン。作業 ID は log start --slug が発行する）"
+  exit 2
+fi
+
+if ! common="$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null)"; then
+  err "git リポジトリの中で実行する"
+  exit 2
+fi
+# 本体のチェックアウトは git worktree list の最初の作業ツリーである。どの worktree の中で実行しても同じ場所に作る。
+root="$(git worktree list --porcelain | sed -n '1s/^worktree //p')"
+if [ -z "$root" ] || [ ! -d "$root" ]; then
+  err "本体のチェックアウトが見つからない"
+  exit 1
+fi
+g() { git -C "$root" "$@"; }
+
+# 作業のブランチは、判断の記録の start 行から引く（tools/records/log branch）。log start が今いた worktree を引き取った作業では、作業 ID と違う名前である。
+# そのブランチの worktree があれば、置き場所がどこでも、それを返す。記録が無いか branch= が無ければ、作業 ID と同じ名前である。
+branch=""
+[ "$named" = 1 ] || branch="$("$(cd "$(dirname "${BASH_SOURCE[0]}")/../records" && pwd)/log" branch --task "$id" --repo "$root" 2>/dev/null)" || branch=""
+[ -n "$branch" ] || branch="$id"
+if [ "$branch" != "$id" ]; then
+  adopted="$(g worktree list --porcelain | awk -v b="branch refs/heads/$branch" '/^worktree /{w=substr($0,10)} $0==b{print w; exit}')"
+  if [ -n "$adopted" ] && [ -d "$adopted" ]; then
+    echo "BRANCH=$branch"
+    echo "WORKTREE_DIR=$adopted"
+    exit 0
+  fi
+  if ! g show-ref --verify -q "refs/heads/$branch"; then
+    err "作業 ID $id のブランチ $branch（判断の記録の start 行の branch=）が無い"
+    exit 1
+  fi
+fi
+
+dir="$root/.worktree/$(basename "$root")/$id"
+if g worktree list --porcelain | grep -qxF "worktree $dir"; then
+  echo "BRANCH=$(git -C "$dir" branch --show-current)"
+  echo "WORKTREE_DIR=$dir"
+  exit 0
+fi
+if [ -e "$dir" ]; then
+  err "$dir があるが git の worktree ではない。中を確かめて片付けてから実行し直す"
+  exit 1
+fi
+
+# .worktree を git に拾わせない。共有の .gitignore は変えず、このチェックアウトだけの exclude に足す。
+exclude="$common/info/exclude"
+mkdir -p "$common/info"
+if ! grep -qxE '/?\.worktree/?' "$exclude" 2>/dev/null; then
+  # 最後の行が改行で終わっていなければ、先に改行を足す。足さないと、利用者の最後のパターンと一行につながる。
+  if [ -s "$exclude" ] && [ -n "$(tail -c 1 "$exclude")" ]; then echo >>"$exclude"; fi
+  echo ".worktree" >>"$exclude"
+fi
+mkdir -p "$(dirname "$dir")"
+
+if g show-ref --verify -q "refs/heads/$branch"; then
+  g worktree add -q "$dir" "$branch" || exit 1
+else
+  base=""
+  # 上流を取り込まないと決めたリポジトリは、git の設定 gori.ignoreUpstream を真にする（リポジトリごとでも、--global でマシン全体でもよい）。
+  ignore="$(g config --type=bool --get gori.ignoreUpstream 2>/dev/null)"
+  case "$?:$ignore" in
+    0:true) upstream=0 ;;
+    0:false | 1:) upstream=1 ;;
+    *) err "git の設定 gori.ignoreUpstream を真偽として読めない（$(g config --get gori.ignoreUpstream 2>/dev/null)）。true か false にする"; exit 2 ;;
+  esac
+  if [ "$upstream" = 1 ] && g remote get-url origin >/dev/null 2>&1; then
+    g fetch -q origin || err "origin の fetch に失敗した。最後に取得した状態を起点にする"
+    base="$(g symbolic-ref -q --short refs/remotes/origin/HEAD)"
+    if [ -z "$base" ]; then
+      for b in main master; do
+        if g show-ref --verify -q "refs/remotes/origin/$b"; then base="origin/$b" && break; fi
+      done
+    fi
+    [ -n "$base" ] || err "origin の既定ブランチが分からない。ローカルの既定ブランチを起点にする"
+    # review はローカルの既定ブランチの先端を含まない commit のレビューを断る（criteria/done）。
+    # ローカルが origin を含む（先行・同一）ならローカルから分岐し、レビューの前の載せ直しを要らなくする。
+    local_b="${base#origin/}"
+    if [ -n "$base" ] && g show-ref --verify -q "refs/heads/$local_b"; then
+      if g merge-base --is-ancestor "$base" "$local_b"; then
+        base="$local_b"
+      elif ! g merge-base --is-ancestor "$local_b" "$base"; then
+        echo "UPSTREAM_DIVERGED=$(g rev-parse "$local_b")...$(g rev-parse "$base")"
+        err "ローカルの $local_b と $base が分かれている。ローカルの $local_b を起点にする。origin を扱わせないなら git config gori.ignoreUpstream true を設定する"
+        base="$local_b"
+      fi
+    fi
+  fi
+  if [ -z "$base" ]; then
+    for b in main master; do
+      if g show-ref --verify -q "refs/heads/$b"; then base="$b" && break; fi
+    done
+  fi
+  if [ -z "$base" ]; then
+    err "起点にする既定ブランチ（origin/HEAD、main、master）が見つからない"
+    exit 1
+  fi
+  # 起点の追跡を付けない。付けると、作業ブランチでの pull が既定ブランチを取り込む。
+  g worktree add -q --no-track -b "$id" "$dir" "$base" || exit 1
+  echo "BASE=$base"
+fi
+echo "BRANCH=$branch"
+echo "WORKTREE_DIR=$dir"

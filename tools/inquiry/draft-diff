@@ -1,0 +1,49 @@
+#!/usr/bin/env node
+// 問い合わせ対応の下書きと、人間が送った文の差を、そのまま、一部を直した、ほぼ書き直した、の三つに分ける。
+// 下書きがそのまま送られた度合いを、作業の記録に書くためである（docs/inquiry.md「完了と数字」）。
+// 文面は標準出力に出さない。出力が記録に写っても、問い合わせの本文が残らないようにするためである。
+import { readFileSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { parseArgs } from '../lib/args.mjs';
+import { classify, CONFIG_PATH, KINDS, rewriteThreshold } from '../lib/inquiry.mjs';
+
+const USAGE = `使い方:
+  draft-diff --sent <送られた文のファイル> [--draft <下書きのファイル>] [--config <設定のファイル>]
+    最終行に RESULT=<${Object.values(KINDS).join('|')}> を出す。下書きを渡さなければ 不明 を出す。
+    境目は設定（既定は ${CONFIG_PATH}）から読む。
+終了コード: 0 成功、1 設定を読めない、2 使い方の誤り`;
+
+const die = (msg, code) => {
+  console.error(msg);
+  process.exit(code);
+};
+const { flags, positional } = parseArgs(process.argv.slice(2), { value: ['sent', 'draft', 'config'] }, USAGE);
+if (positional.length > 0 || flags.sent === undefined) die(USAGE, 2);
+const read = (path, what) => {
+  try {
+    return readFileSync(path, 'utf8');
+  } catch (e) {
+    return die(`draft-diff: ${what} ${path} を読めない: ${e.message}`, 2);
+  }
+};
+const sent = read(flags.sent, '送られた文');
+if (sent.trim() === '') die(`draft-diff: 送られた文 ${flags.sent} が空である`, 2);
+const draft = flags.draft === undefined ? undefined : read(flags.draft, '下書き');
+if (draft !== undefined && draft.trim() === '') die(`draft-diff: 下書き ${flags.draft} が空である。下書きが無いなら --draft を渡さない`, 2);
+
+let result;
+if (draft === undefined) {
+  result = classify(undefined, sent);
+} else {
+  const root = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
+  let threshold;
+  try {
+    threshold = rewriteThreshold(flags.config ?? join(root, CONFIG_PATH));
+  } catch (e) {
+    die(`draft-diff: ${e.message}`, 1);
+  }
+  result = classify(draft, sent, threshold);
+  console.log(`RATIO=${result.ratio.toFixed(2)} THRESHOLD=${threshold}`);
+}
+console.log(`RESULT=${result.kind}`);

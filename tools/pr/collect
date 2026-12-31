@@ -1,0 +1,20 @@
+#!/usr/bin/env node
+// PR のレビューの材料（PR 本体、変更ファイルと patch、レビュー、レビューコメント、PR へのコメント、check run）を一つの JSON にまとめる。
+// 使い方: collect <PR の番号か URL> [--out <ファイル>]
+import { writeFileSync } from 'node:fs';
+import { parseArgs } from '../lib/args.mjs';
+import { PrError, collect, prTarget, runMain } from '../lib/pr.mjs';
+
+const USAGE = '使い方: collect <PR の番号か URL> [--out <ファイル>]';
+const { flags, positional } = parseArgs(process.argv.slice(2), { value: ['out'] }, USAGE);
+
+runMain(() => {
+  if (flags.out === '') throw new PrError(`--out にはファイルのパスを渡す\n${USAGE}`);
+  if (positional.length > 1) throw new PrError(`余った引数がある: ${positional.slice(1).join(' ')}`);
+  const json = `${JSON.stringify(collect(prTarget(positional[0])), null, 2)}\n`;
+  if (flags.out) {
+    writeFileSync(flags.out, json);
+    console.log(flags.out);
+  } else process.stdout.write(json);
+  return 0;
+});

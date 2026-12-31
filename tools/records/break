@@ -1,0 +1,113 @@
+#!/usr/bin/env node
+// 壊し役を起動する。レビューする commit のアプリを壊し役ごとに起動し、作っていないエージェントに、違う狙いで並行に壊しにかからせる（docs/design.md の「壊し役」）。
+import { spawnSync } from 'node:child_process';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { orDie } from '../lib/args.mjs';
+import { BREAK, goriDir, reviewRange } from '../lib/audit.mjs';
+import { breakConfig, needsBreak } from '../lib/break.mjs';
+import { modelFor } from '../lib/models.mjs';
+import { notReviewable, priorReview, reviewTarget, reviewerLauncher } from '../lib/reviewer-launch.mjs';
+
+const goriRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
+const ROLE = 'breaker';
+const USAGE = '使い方: break --task <作業ID> [--sha <commit>] [--base <commit>] [--model <名前>] [--repo <dir>] [--dry-run]';
+// 壊し役に順に割り当てる狙い。壊し役の数がこれより多ければ、始めに戻って割り当てる。
+const AIMS = [
+  '操作の速さと順序：速い連打、二重の送信、途中で閉じる、戻る、再読み込みする、二つの画面や二人の利用者で同時に操作する。',
+  '通信：遅い応答、途中で切れる通信、失敗の応答、応答の順序の入れ替わり。道具が画面の通信を止めたり遅らせたりできれば、それを使う。',
+  'データと権限：大量のデータ、長い文字列、記号、空、境目の値。権限の無い利用者、飛ばした手順、直接開いた画面。',
+];
+// 一つの壊し役が使う時間の目安（分）。
+const MINUTES = 10;
+
+const die = (msg, code = 2) => {
+  console.error(msg);
+  process.exit(code);
+};
+const { flags, task, repo, sha, audit, numbered, start } = orDie(() => reviewTarget(process.argv.slice(2), USAGE));
+
+const config = orDie(() => breakConfig(goriDir(repo)));
+const { base, how, changed } = orDie(() => reviewRange(repo, start, sha, flags.base));
+if (!needsBreak(config, changed)) {
+  console.log(`不要: ${config ? `commit ${sha.slice(0, 12)} の範囲（起点 ${base.slice(0, 12)}）の差分は、製品のコード（${config.paths.join('、')}）を変えていない` : 'このリポジトリには、壊し役の設定（repo.yml の break_paths）が無い'}。壊し役を起動しない`);
+  process.exit(0);
+}
+const blocked = notReviewable({ repo, sha, goriRoot, task, retry: `break --task ${task}` });
+if (blocked) die(blocked);
+
+const model = flags.model ?? orDie(() => modelFor(goriRoot, ROLE));
+const launcher = orDie(() => reviewerLauncher({ repo, goriRoot, agent: `gori:${ROLE}`, model }));
+const { last, parts, answerSection } = priorReview({ repo, task, sha, numbered, kind: BREAK, answerType: 'break-answer' });
+const priorSection = last?.result !== 'fail' ? '' : `
+## 前回見つかった壊れ方
+この作業の前回の確認（${parts.who}）で、次の壊れ方が再現した。始めに、直っていることを確かめる。直っていなければ不合格である。
+${parts.list}
+${answerSection}`;
+
+const verdictTool = join(goriRoot, 'tools', 'records', 'verdict');
+const record = `${verdictTool} record --task ${task} --sha ${sha} --model ${model} --kind ${BREAK}`;
+const names = Array.from({ length: config.count }, (_, i) => `breaker-${i + 1}`);
+const promptOf = (name, aim) => `あなたは壊し役 ${name} である。次の依頼を、この文章だけを頼りに実行すること。
+
+## 目的
+作業 ${task} の commit ${sha} が変えた機能を、動いているアプリで壊しにかかる。
+
+## 範囲
+\`git diff ${base}..${sha}\` の変更で振る舞いが変わる機能と、それを使う機能が対象である。起点 ${base} は ${how}である。
+
+## 狙い
+${aim}
+ほかの壊し役が、違う狙いで同時に動いている。この狙いで試し終えたら、時間の残りで、差分から壊れそうだと思うところを試す。
+
+## 操作
+アプリは、あなた専用のものが ${name} という名前で起動してある。起動し直さず、片付けもしない。
+操作の道具の使い方は、現在のディレクトリの ${config.guide} にある。始めに読む。
+動画などの証拠は、環境変数 GORI_VERDICT_OUTBOX のディレクトリの下の evidence/ に置く。再現に使った操作のファイルも、そこに写す。ほかの場所のファイルは、終わると消える。
+${priorSection}
+## 時間
+${MINUTES} 分を目安に終える。
+
+## 報告の形式
+最後に必ず次のどちらかを一度だけ実行して、結果を記録する。
+
+\`\`\`
+${record} --result pass --evidence "<試した操作と、確かめた結果>" [--suggest "<差分の前からある壊れ方、再現しなかった気づき>"]
+${record} --result fail --finding "<始めの状態、操作の手順、期待、実際に起きたこと>" --evidence "<再現した回数と、証拠のファイル、記録の該当の行>"
+\`\`\`
+--evidence、--finding、--suggest は、一件ごとに繰り返して渡す。
+`;
+const requests = names.map((label, i) => ({ label, text: promptOf(label, AIMS[i % AIMS.length]) }));
+
+console.log(`壊し役 ${names.length} 体。モデル: ${model}`);
+if (flags['dry-run']) {
+  for (const { text } of requests) console.log(launcher.describe(text));
+  process.exit(0);
+}
+
+const seconds = (from) => Math.round((Date.now() - from) / 1000);
+function sh(wt, command, name) {
+  const r = spawnSync('sh', ['-c', command], { cwd: wt, encoding: 'utf8', env: { ...process.env, ...(name ? { GORI_BREAK_NAME: name } : {}) }, maxBuffer: 64 * 1024 * 1024 });
+  return r.status === 0 ? null : `${command} が終了コード ${r.status} で終わった:\n${`${r.stdout}${r.stderr}`.trim().slice(-2000)}`;
+}
+const started = [];
+async function prepare(wt) {
+  const from = Date.now();
+  const failed = sh(wt, config.build);
+  if (failed) throw new Error(`アプリを組み立てられない。${failed}`);
+  for (const name of names) {
+    started.push(name);
+    const bad = sh(wt, config.up, name);
+    if (bad) throw new Error(`アプリを起動できない。${bad}`);
+  }
+  console.log(`組み立てと起動: ${seconds(from)} 秒`);
+  return requests;
+}
+function cleanUp(wt) {
+  for (const name of started) {
+    const bad = sh(wt, config.down, name);
+    if (bad) console.error(`アプリを片付けられない（${name}）。${bad}`);
+  }
+}
+
+process.exit(await launcher.run({ task, sha, audit, base, kind: BREAK, prompts: prepare, after: cleanUp }));

@@ -1,0 +1,47 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 430" font-family="Hiragino Sans, Noto Sans CJK JP, sans-serif" font-size="16" fill="#1f2933">
+  <defs>
+    <marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#7b8794"/></marker>
+  </defs>
+  <rect width="1280" height="430" fill="#ffffff"/>
+
+  <rect x="30" y="95" width="210" height="100" rx="10" fill="#ffffff" stroke="#cbd2d9" stroke-width="1.5"/>
+  <text x="135" y="151" text-anchor="middle">メンテナのマシン</text>
+  <rect x="380" y="95" width="210" height="100" rx="10" fill="#f5f7fa" stroke="#cbd2d9" stroke-width="1.5"/>
+  <text x="485" y="151" text-anchor="middle" font-size="17" font-weight="600">上流（GitHub）</text>
+
+  <!-- 下流：手元のマシン -->
+  <rect x="760" y="30" width="490" height="230" rx="14" fill="#eff6ff" stroke="#2563eb" stroke-width="1.5"/>
+  <text x="784" y="68" font-size="17" font-weight="600">手元のマシン（下流）</text>
+  <g stroke="#cbd2d9" fill="#ffffff" stroke-width="1.5">
+    <rect x="784" y="92" width="211" height="140" rx="10"/>
+    <rect x="1015" y="92" width="211" height="140" rx="10"/>
+  </g>
+  <g text-anchor="middle">
+    <text x="889" y="158">gori のチェックアウト</text>
+    <text x="889" y="184" font-size="13" fill="#52606d">独自に育てる</text>
+    <text x="1120" y="158">学び、プール、記録</text>
+    <text x="1120" y="184" font-size="13" fill="#52606d">手元だけに置く</text>
+  </g>
+
+  <!-- 下流：ほかのマシン -->
+  <rect x="760" y="300" width="490" height="100" rx="14" fill="#f5f7fa"/>
+  <text x="784" y="356" font-size="17" font-weight="600">ほかの下流</text>
+  <text x="1226" y="355" text-anchor="end" font-size="13" fill="#52606d">別の形に育つ</text>
+
+  <!-- 矢印 -->
+  <g stroke="#7b8794" stroke-width="1.6" fill="none">
+    <path d="M240 145H378" marker-end="url(#a)"/>
+    <path d="M590 105H758" marker-end="url(#a)"/>
+    <path d="M590 145H758" stroke-dasharray="6 5" marker-end="url(#a)"/>
+    <path d="M760 185H592" stroke-dasharray="6 5" marker-end="url(#a)"/>
+    <path d="M485 195V350H758" marker-end="url(#a)"/>
+    <path d="M667 177L683 193M683 177L667 193" stroke="#1f2933" stroke-width="2"/>
+  </g>
+  <g font-size="13" fill="#52606d" text-anchor="middle">
+    <text x="309" y="135">push</text>
+    <text x="675" y="95">clone</text>
+    <text x="675" y="135">任意で取り込む</text>
+    <text x="675" y="215">戻す仕組みは無い</text>
+    <text x="675" y="340">clone</text>
+  </g>
+</svg>

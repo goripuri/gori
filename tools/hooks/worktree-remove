@@ -1,0 +1,36 @@
+#!/usr/bin/env node
+// WorktreeRemove のフック。Claude Code が worktree を手放すとき（デスクトップ版のアーカイブなど）に呼ばれる。
+// このフックがあると、Claude Code は自分では worktree を消さない。消すかどうかは、ここで決める（H-E12）。
+// 標準入力の JSON の worktree_path を読み、tools/repo/prune-worktrees --apply --released --path に渡す。
+// 片付けの基準は prune-worktrees が持つ。未 commit の変更や、main に入っていない commit がある worktree は、消さずに残す。
+// 残した理由は標準エラーに出す。残った worktree は、後から tools/repo/prune-worktrees で一覧できる。
+// worktree が既に無ければ、何もせず 0 で終わる。残したときも 0 で終わる。判定そのものに失敗したときだけ、0 以外で終わる。
+// このフックは設定ファイルの一か所だけに置く（tools/repo/settings-hooks）。プラグインの hooks.json には置かない。
+import { spawnSync } from 'node:child_process';
+import { existsSync, readFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const fail = (msg) => {
+  console.error(`worktree-remove: ${msg}`);
+  process.exit(1);
+};
+let input;
+try {
+  input = JSON.parse(readFileSync(0, 'utf8'));
+} catch (e) {
+  fail(`標準入力を JSON として読めない: ${e.message}`);
+}
+const dir = input?.worktree_path;
+if (typeof dir !== 'string' || !dir) fail('入力に worktree_path が無い');
+if (!existsSync(dir)) process.exit(0);
+// 道具は、片付ける worktree の外で動かす。中で動かすと、中にいることを理由に残すためである。本体のチェックアウトは git worktree list の先頭に出る。
+const list = spawnSync('git', ['-C', dir, 'worktree', 'list', '--porcelain'], { encoding: 'utf8' });
+const root = /^worktree (.+)$/m.exec(list.stdout ?? '')?.[1];
+if (list.status !== 0 || !root) fail(`${dir} は git の worktree でない`);
+const tool = join(dirname(fileURLToPath(import.meta.url)), '..', 'repo', 'prune-worktrees');
+const r = spawnSync(tool, ['--apply', '--released', '--path', dir], { cwd: root, encoding: 'utf8' });
+// 判定と片付けの行は、標準出力でなく標準エラーに出す。標準出力は Claude Code が読むためである。
+process.stderr.write(`${r.stdout ?? ''}${r.stderr ?? ''}`);
+if (r.error) fail(`${tool} を起動できない: ${r.error.message}`);
+if (r.status !== 0) fail(`worktree ${dir} の片付けに失敗した（終了コード ${r.status}）`);

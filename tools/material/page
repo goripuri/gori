@@ -1,0 +1,152 @@
+#!/usr/bin/env node
+// 説明資料の一枚の HTML を、正本のマークダウンと照らす。設計は docs/material.md の「一枚の HTML」にある。
+// HTML は gori が正本を元に直接書くので、うっかり文を足す、削る、言い換えることがある。check はそれを挙げる。
+// 書き手のうっかりを捕まえる検査であり、わざと隠した文や読み込みは見つけない。
+// スタイルで足した文と、属性に書いた文は見ない。
+// スクリプトは、スライドの送りの骨組み（隣の slides.html）のものだけを通す。送りの作りを書くたびに変えないためである。
+// 比べるのは、見出し、項目、表のセル、段落の行のかたまりごとの文字の並びで、空白と強調の記号は除く。
+// 見せ方と順序は見ない。一枚ごとに見せ方を選べるようにするためである。
+// かたまりを分けて置くことも言い換えとして挙げる。どこまでが元の文かを、目で追わずに確かめられるようにするためである。
+// 正本の記法は、次の書き方を読む。見出し（#）、箇条書き（- と * と 1.）、表（セルの中に | を書かない）、太字（**）、
+// リンクと画像（URL に括弧を書かない）、行内コード（一つのバッククォート）、コードブロック（三つのバッククォートか ~~~）。
+// 一つの * の強調、引用の記号、区切り線も外す。
+// HTML の文字参照は、amp、lt、gt、quot、apos、nbsp と数値のものを読む。
+// これ以外の書き方は、正しく描いた HTML でも食い違いとして挙がることがある。書き手が書き方を変えれば済むためである。
+import { existsSync, readFileSync, statSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const USAGE = `使い方:
+  page check <正本（.md）> <HTML>   HTML の文が正本の文と一致するか、外のファイルを読み込んでいないか、スクリプトが骨組みと同じかを確かめる
+終了コード: 0 一致、1 食い違いか、外のファイルの読み込みか、骨組みと違うスクリプトがある、2 使い方の誤り`;
+
+const die = (msg, code) => {
+  console.error(msg);
+  process.exit(code);
+};
+const norm = (s) => s.replace(/\s+/g, '');
+// 行内の記法を外し、画面に出る文字だけにする。画像は文字として出ないので除く。
+// 行内コードの中の記号は文字なので、行内コードを仮の印に置き換えてから記法を外し、あとで中身に戻す。
+function inline(s) {
+  const codes = [];
+  return s
+    .replace(/`([^`]*)`/g, (_, code) => `\0${codes.push(code) - 1}\0`)
+    .replace(/!\[[^\]]*\]\([^)]*\)/g, '')
+    .replace(/\[([^\]]*)\]\([^)]*\)/g, '$1')
+    .replace(/\*\*/g, '')
+    .replace(/\*([^*\s][^*]*)\*/g, '$1')
+    .replace(/\0(\d+)\0/g, (_, n) => codes[n]);
+}
+
+// 正本のかたまり。コードブロックは、中の行をまとめて一つのかたまりにする。閉じていなければ、終わりまでを中身とする。
+// 表の区切りの行は、表の二行目にあるときだけ読み飛ばす。本体の行がハイフンだけのこともあるためである。
+function sourceChunks(text) {
+  const chunks = [];
+  let fence;
+  let tableRow = 0;
+  for (const line of text.split('\n')) {
+    const mark = /^\s*(```|~~~)/.exec(line)?.[1];
+    const cells = !fence && !mark && line.trim().startsWith('|') ? line.trim().replace(/^\||\|$/g, '').split('|') : undefined;
+    tableRow = cells ? tableRow + 1 : 0;
+    if (fence) {
+      if (mark === fence.mark) {
+        chunks.push(fence.lines.join(''));
+        fence = undefined;
+      } else fence.lines.push(line);
+    } else if (mark) fence = { mark, lines: [] };
+    else if (cells) {
+      if (!(tableRow === 2 && cells.every((c) => /^\s*:?-+:?\s*$/.test(c)))) chunks.push(...cells.map(inline));
+    } else if (!/^\s*---+\s*$/.test(line)) chunks.push(inline(line.replace(/^\s*(>\s*)*(#{1,6}\s+|[-*]\s+|\d+\.\s+)?/, '')));
+  }
+  if (fence) chunks.push(fence.lines.join(''));
+  return chunks.map(norm).filter(Boolean);
+}
+
+const ENTITIES = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", nbsp: ' ' };
+const decode = (s) =>
+  s.replace(/&(#x?[0-9a-f]+|[a-z]+);/gi, (m, e) => {
+    if (e[0] !== '#') return ENTITIES[e.toLowerCase()] ?? m;
+    const code = /^#x/i.test(e) ? parseInt(e.slice(2), 16) : Number(e.slice(1));
+    return code <= 0x10ffff ? String.fromCodePoint(code) : m;
+  });
+// 文の中の飾りのタグ。これらはかたまりを分けない。
+const INLINE_TAGS = 'strong|b|em|i|u|span|code|a|mark|small';
+// タグの中身。引用符の中の > は、タグの終わりでない（alt="申請 -> 承認" など）。
+const TAG_BODY = `(?:[^>"']|"[^"]*"|'[^']*')*`;
+
+// HTML のかたまり。題、スタイル、スクリプト、送りのボタン（nav）は本文でないので除く。
+function pageChunks(html) {
+  return html
+    .replace(/<(script|style|nav|title)\b[\s\S]*?<\/\1\s*>/gi, '')
+    .replace(new RegExp(`</?(${INLINE_TAGS})\\b${TAG_BODY}>`, 'gi'), '')
+    // 英字で始まらない < > は、タグでなく文字として画面に出るので、分け目にしない。
+    .split(new RegExp(`</?[a-z]${TAG_BODY}>|<![^>]*>`, 'i'))
+    .map((t) => norm(decode(t)))
+    .filter(Boolean);
+}
+
+// 外のファイルの読み込み。一つのファイルで開けるようにするためである。よくある書き方を挙げるもので、すべての書き方は挙げない。
+// 見るのは、ファイルを指す属性、スタイルの中の @import と url( と image-set( である。スクリプトは offShell が見る。
+// a と area の href と xlink:href は、読み手が押すリンクで、読み込みでない。data: の埋め込みと、# で始まる同じファイルの中の参照は、外でない。
+const LOAD_ATTRS = ['src', 'srcset', 'poster', 'data', 'href', 'xlink:href'];
+const LINK_TAGS = ['a', 'area'];
+// 要素の中身を、要素ごとに返す。
+const bodiesOf = (html, tag) => [...html.matchAll(new RegExp(`<${tag}\\b${TAG_BODY}>([\\s\\S]*?)</${tag}\\s*>`, 'gi'))].map((m) => m[1]);
+
+// 骨組みと違うスクリプト。HTML にスクリプトがあれば、骨組みのスクリプトと一字ずつ同じでなければ挙げる。
+const SHELL = join(dirname(fileURLToPath(import.meta.url)), 'slides.html');
+function offShell(html) {
+  const [shell] = bodiesOf(readFileSync(SHELL, 'utf8'), 'script');
+  return bodiesOf(html, 'script')
+    .filter((s) => s.trim() !== shell.trim())
+    .map((s) => norm(s).slice(0, 40));
+}
+function externalLoads(html) {
+  const local = (v) => /^(data:|#)/i.test(v.trim());
+  // srcset は、空白を伴うコンマで区切った候補を一つずつ見る。data: の中のコンマは空白を伴わない。
+  const localAttr = (a) => (a.name === 'srcset' ? a.value.split(/,\s+/) : [a.value]).every(local);
+  const styles = bodiesOf(html, 'style');
+  // スクリプトとスタイルの中の文字（i<n と data = の並びなど）を、要素と属性として読まないよう、中身を除いてから属性を探す。
+  html = html.replace(new RegExp(`(<(script|style)\\b${TAG_BODY}>)[\\s\\S]*?(</\\2\\s*>)`, 'gi'), '$1$3');
+  // 名前の属性を持つ要素ごとに、要素の名前、属性の名前、属性の値を返す。値は、二重、一重の引用符と、引用符なしの三つの書き方で拾う。
+  const attrs = (name) =>
+    [...html.matchAll(new RegExp(`<([\\w:-]+)\\b${TAG_BODY}?\\s${name}\\s*=\\s*(?:"([^"]*)"|'([^']*)'|([^\\s>]*))`, 'gi'))].map((m) => ({ tag: m[1], name, value: m[2] ?? m[3] ?? m[4] }));
+  // 本文に書かれた同じ文字を拾わないよう、スタイルは style の要素と属性の中だけを見る。
+  // 属性の値は文字参照を戻してから読む（url(&quot;…&quot;) など）。スタイルの注釈の中は読み込まれないので除く。
+  const css = [...styles, ...attrs('style').map((a) => decode(a.value))].join('\n').replace(/\/\*[\s\S]*?\*\//g, '');
+  const all = (text, re) => [...text.matchAll(re)];
+  return [
+    ...LOAD_ATTRS.flatMap(attrs)
+      .filter((a) => !localAttr(a) && !(a.name.endsWith('href') && LINK_TAGS.includes(a.tag.toLowerCase())))
+      .map((a) => `<${a.tag} ${a.name}=${a.value}>`),
+    ...all(css, /@import\b[^;]+/gi).map((m) => m[0]),
+    ...all(css, /url\(\s*["']?([^"')]*)/gi).filter((m) => !local(m[1])).map((m) => `url(${m[1]})`),
+    ...all(css, /image-set\(((?:[^()]|\([^)]*\))*)\)/gi).flatMap((m) => all(m[1].replace(/url\([^)]*\)?/gi, ''), /["']([^"']+)["']/g).filter((q) => !local(q[1])).map((q) => `image-set(${q[1]})`)),
+  ];
+}
+
+const count = (items) => items.reduce((m, x) => m.set(x, (m.get(x) ?? 0) + 1), new Map());
+// a にあって b に足りないかたまりを、足りない回数だけ返す。
+const missing = (a, b) => [...a].flatMap(([k, n]) => Array(Math.max(0, n - (b.get(k) ?? 0))).fill(k));
+
+function check(md, html) {
+  for (const f of [md, html]) if (!existsSync(f) || !statSync(f).isFile()) die(`page: ${f} が無い`, 2);
+  // 注釈の中は画面に出ず、読み込まれず、動かないので、どの検査でも先に除く。
+  // script と style の中の <!-- は注釈でないので、中身はそのまま残す。先に始まった方を一まとまりとして読む。
+  const page = readFileSync(html, 'utf8').replace(new RegExp(`(<(script|style)\\b${TAG_BODY}>[\\s\\S]*?</\\2\\s*>)|<!--[\\s\\S]*?-->`, 'gi'), (m, keep) => keep ?? '');
+  const source = sourceChunks(readFileSync(md, 'utf8'));
+  const [a, b] = [count(source), count(pageChunks(page))];
+  const lines = [
+    ...missing(a, b).map((k) => `正本にあって HTML に無い: ${k}`),
+    ...missing(b, a).map((k) => `HTML にあって正本に無い: ${k}`),
+    ...externalLoads(page).map((k) => `外のファイルを読み込んでいる: ${k}`),
+    ...offShell(page).map((k) => `スクリプトが骨組み（slides.html）と違う: ${k}…`),
+  ];
+  for (const l of lines) console.log(l);
+  console.log(lines.length ? `page: ${lines.length} 件` : `page: 一致（${source.length} かたまり）`);
+  process.exit(lines.length ? 1 : 0);
+}
+
+const [cmd, ...rest] = process.argv.slice(2);
+if (cmd !== 'check' || rest.length !== 2) die(USAGE, 2);
+check(...rest);
